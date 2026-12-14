@@ -132,3 +132,10 @@
 # ---------------------------------------------------------------------------
 -keep class com.russhwolf.settings.** { *; }
 -dontwarn com.russhwolf.settings.**
+
+# ---------------------------------------------------------------------------
+# WebView @JavascriptInterface bridge for synced YouTube PLL telemetry
+# ---------------------------------------------------------------------------
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

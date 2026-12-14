@@ -366,7 +366,8 @@ fun FullPlayerItem(
     val poweredOff = item.player.isPoweredOff
     val onPrimaryContainer = MaterialTheme.colorScheme.onPrimaryContainer
     val controlTint = colors.controlTint
-    var videoMode by remember(item.player.id) { mutableStateOf(false) }
+    val activeVideoPlayerId by SyncedVideoSession.activePlayerId.collectAsStateWithLifecycle()
+    val videoMode = activeVideoPlayerId == item.player.id
     var exploreSheetTab by remember(item.player.id) { mutableStateOf<String?>(null) }
 
     // Live position from PlayerPositionTracker — single source of truth shared
@@ -377,9 +378,9 @@ fun FullPlayerItem(
         ?: item.queueInfo?.elapsedTime?.toFloat()
         ?: 0f
 
-    LaunchedEffect(poweredOff, currentMedia == null) {
+    LaunchedEffect(poweredOff, currentMedia == null, videoMode) {
         if (poweredOff || currentMedia == null) {
-            videoMode = false
+            if (videoMode) SyncedVideoSession.close()
             exploreSheetTab = null
         }
     }
@@ -416,6 +417,8 @@ fun FullPlayerItem(
             if (videoMode && isSyncedVideoSupported && currentMedia != null && !poweredOff) {
                 SyncedVideoBox(
                     modifier = Modifier.fillMaxSize(),
+                    playerId = item.player.id,
+                    positionKey = item.positionKey ?: item.queueOrPlayerId,
                     title = currentMedia.title.orEmpty(),
                     artist = currentMedia.artist.orEmpty(),
                     album = currentMedia.album.orEmpty(),
@@ -425,7 +428,10 @@ fun FullPlayerItem(
                     elapsedSec = displayPosition.toDouble(),
                     serverBaseUrl = videoServerBaseUrl ?: "https://ma.bhavin.lat",
                     authToken = videoAuthToken,
-                    onClose = { videoMode = false },
+                    onPlayPause = { playerAction(item, PlayerAction.TogglePlayPause) },
+                    onNext = { playerAction(item, PlayerAction.Next) },
+                    onPrevious = { playerAction(item, PlayerAction.Previous) },
+                    onClose = { SyncedVideoSession.close() },
                 )
             } else {
                 currentMedia?.imageUrl?.let {
@@ -486,7 +492,7 @@ fun FullPlayerItem(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color.Black.copy(alpha = 0.74f))
-                                .clickable { videoMode = true }
+                                .clickable { SyncedVideoSession.open(item.player.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Text(

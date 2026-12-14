@@ -8,6 +8,8 @@ actual val isSyncedVideoSupported: Boolean = false
 @Composable
 actual fun SyncedVideoBox(
     modifier: Modifier,
+    playerId: String,
+    positionKey: String,
     title: String,
     artist: String,
     album: String,
@@ -17,9 +19,17 @@ actual fun SyncedVideoBox(
     elapsedSec: Double,
     serverBaseUrl: String,
     authToken: String?,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit,
     onClose: () -> Unit,
 ) {
     // Synced YouTube video overlay is Android-only.
+}
+
+@Composable
+actual fun FullscreenVideoHost() {
+    // Fullscreen landscape synced video host is Android-only.
 }
 
 @Composable

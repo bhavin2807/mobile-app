@@ -3,15 +3,25 @@
 package io.music_assistant.client.ui.compose.home.players
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.OrientationEventListener
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,12 +58,14 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,24 +73,33 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import io.music_assistant.client.data.PlayerPositionTracker
 import io.music_assistant.client.imageloader.rememberArtworkRequest
+import io.music_assistant.client.nav.BackHandler
 import io.music_assistant.sendspin.android.BitPerfectAudioStatus
 import io.music_assistant.sendspin.android.BitPerfectSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.koin.core.context.GlobalContext
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -88,9 +109,30 @@ import kotlin.math.round
 
 actual val isSyncedVideoSupported: Boolean = true
 
+/**
+ * Coordinates Activity screen orientation with [MainActivity] when Synced Video mode is open:
+ * - [SENSOR_AUTO]: unlocks full sensor rotation so turning a phone sideways automatically rotates
+ *   the video to landscape fullscreen (even if Android's Auto-Rotate tile is off).
+ * - [FORCE_LANDSCAPE]: user tapped Fullscreen while holding the phone upright.
+ * - [FORCE_PORTRAIT]: temporary hold when user tapped Exit Fullscreen while still holding sideways;
+ *   automatically returns to [SENSOR_AUTO] as soon as the phone is held upright again.
+ * - [NORMAL]: video is closed; MainActivity applies its normal portrait/tablet rule.
+ */
+enum class VideoOrientationMode {
+    NORMAL,
+    SENSOR_AUTO,
+    FORCE_LANDSCAPE,
+    FORCE_PORTRAIT,
+}
+
+object VideoOrientationController {
+    val mode = MutableStateFlow(VideoOrientationMode.NORMAL)
+}
+
 private const val PREFS_NAME = "ma_video_offsets"
 private const val AUDIOPHILE_PREFS = "ma_audiophile_prefs"
 private const val KEY_BIT_PERFECT = "bit_perfect_enabled"
+private const val COMPACT_PHONE_MAX_SW_DP = 600
 
 private val SpotifyGreen = Color(0xFF1DB954)
 private val SpotifyBrightGreen = Color(0xFF1ED760)
@@ -105,6 +147,70 @@ private data class VideoCandidate(
     val channel: String,
     val duration: String,
 )
+
+private data class ActiveVideoData(
+    val playerId: String,
+    val positionKey: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val uri: String,
+    val durationSec: Int,
+    val isPlaying: Boolean,
+    val elapsedSec: Double,
+    val serverBaseUrl: String,
+    val authToken: String?,
+    val onPlayPause: () -> Unit,
+    val onNext: () -> Unit,
+    val onPrevious: () -> Unit,
+    val onClose: () -> Unit,
+) {
+    val trackKey: String get() = "$uri|$title|$artist"
+}
+
+private data class VideoEngineUiState(
+    val loading: Boolean = true,
+    val videos: List<VideoCandidate> = emptyList(),
+    val videoIndex: Int = 0,
+    val videoOffset: Double = 0.0,
+    val videoMuted: Boolean = true,
+    val driftMs: Int? = null,
+    val pllRate: Double = 1.0,
+    val ytState: Int = -1,
+    val isFullscreen: Boolean = false,
+    val webViewGen: Int = 0,
+)
+
+private interface VideoEngineActions {
+    fun toggleMute()
+    fun nudge(delta: Double)
+    fun resetOffset()
+    fun forceResync()
+    fun nextVideo()
+    fun retry()
+    fun enterFullscreen()
+    fun exitFullscreen()
+    fun closeVideo()
+}
+
+private object ActiveVideoBus {
+    val data = MutableStateFlow<ActiveVideoData?>(null)
+    val uiState = MutableStateFlow(VideoEngineUiState())
+
+    @SuppressLint("StaticFieldLeak")
+    var webView: WebView? = null
+    var actions: VideoEngineActions? = null
+}
+
+private class SyncTelemetryBridge(
+    private val mainHandler: Handler,
+    private val onTelemetryUpdate: (driftMs: Int, rate: Double, state: Int) -> Unit,
+) {
+    @JavascriptInterface
+    fun onTelemetry(driftMs: Int, rate: Double, state: Int) {
+        mainHandler.post { onTelemetryUpdate(driftMs, rate, state) }
+    }
+}
 
 private data class LrcLine(
     val timeSec: Double,
@@ -146,6 +252,12 @@ private data class PanelStateInfo(
     val serverFormatLabel: String = "",
     val serverIsHiRes: Boolean = false,
 )
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 private fun loadSavedOffset(context: Context, videoId: String): Double {
     if (videoId.isBlank()) return 0.0
@@ -493,15 +605,25 @@ private suspend fun fetchVideoCandidates(
     emptyList()
 }
 
+/**
+ * Dual-stage sub-200ms PLL sync engine inside the YouTube IFrame WebView:
+ * 1. Projects exact audio master time continuously at 50ms (20 Hz) via performance.now().
+ * 2. Smooths YouTube iframe's ~250ms infoDelivery currentTime ticks to remove staircase jitter.
+ * 3. Stage 1 (|err| > 0.85s): self-calibrating compensated hard seek (learns seekLatencyEst).
+ * 4. Stage 2 (0.055s < |err| <= 0.85s, muted FLAC mode): smooth zero-rebuffer playback-rate
+ *    micro-servo (1.5x / 1.25x / 0.75x / 0.5x) locking tightly within ±35-60ms (< 0.06s)!
+ * 5. Reports live drift telemetry back to Android UI via window.__maBridge.onTelemetry().
+ */
 private fun buildYouTubeEmbedHtml(
     videoId: String,
-    startSec: Int,
+    startSec: Double,
     muted: Boolean,
     isPlaying: Boolean,
     origin: String,
 ): String {
     val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "")
     val safeOrigin = origin.replace("'", "")
+    val startFormatted = String.format(Locale.US, "%.3f", startSec.coerceAtLeast(0.0))
     return """
         <!DOCTYPE html>
         <html>
@@ -518,46 +640,218 @@ private fun buildYouTubeEmbedHtml(
           var ytPlayer = null;
           var ytReady = false;
           var currentVid = '$safeId';
-          var lastSeekMs = 0;
-          var pending = { target: $startSec, playing: $isPlaying, muted: $muted, force: true };
 
-          function applySync(target, playing, force, muted) {
-            pending = { target: target, playing: playing, muted: muted, force: force };
+          // Monotonic audio master clock anchor
+          var anchorTarget = $startFormatted;
+          var anchorPerfMs = performance.now();
+          var anchorPlaying = $isPlaying;
+          var anchorMuted = $muted;
+
+          // PLL servo & adaptive seek calibration state
+          var availRates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
+          var curRate = 1.0;
+          var seekLatencyEst = 0.26;
+          var lastHardSeekMs = 0;
+          var seekCalibPending = false;
+          var highDriftSinceMs = 0;
+
+          // Smooth YouTube currentTime tracker (eliminates ~250ms infoDelivery staircase noise)
+          var lastRawYtTime = -1;
+          var lastRawWallMs = 0;
+          var lastTelemetryMs = 0;
+
+          function getExpectedTarget(nowMs) {
+            if (!anchorPlaying) return Math.max(0, anchorTarget);
+            return Math.max(0, anchorTarget + (nowMs - anchorPerfMs) / 1000.0);
+          }
+
+          function pickRate(desired) {
+            if (!availRates || !availRates.length) return desired;
+            var best = 1.0;
+            var bestDiff = 999;
+            for (var i = 0; i < availRates.length; i++) {
+              var r = availRates[i];
+              var d = Math.abs(r - desired);
+              if (d < bestDiff) { bestDiff = d; best = r; }
+            }
+            return best;
+          }
+
+          function setYtRate(rate) {
+            var target = pickRate(rate);
+            if (Math.abs(target - curRate) < 0.01) return;
+            try {
+              ytPlayer.setPlaybackRate(target);
+              curRate = target;
+            } catch (e) {}
+          }
+
+          function hardSeekTo(target, nowMs) {
+            setYtRate(1.0);
+            var seekPos = Math.max(0, target + (anchorPlaying ? seekLatencyEst : 0));
+            try {
+              ytPlayer.seekTo(seekPos, true);
+              lastHardSeekMs = nowMs;
+              seekCalibPending = anchorPlaying;
+              highDriftSinceMs = 0;
+              lastRawYtTime = -1;
+            } catch (e) {}
+          }
+
+          function pllTick() {
             if (!ytReady || !ytPlayer) return;
             try {
-              if (muted) ytPlayer.mute(); else ytPlayer.unMute();
+              var nowMs = performance.now();
+              var target = getExpectedTarget(nowMs);
               var st = ytPlayer.getPlayerState();
-              if (playing && st !== 1 && st !== 3) {
-                ytPlayer.playVideo();
-              } else if (!playing && st === 1) {
-                ytPlayer.pauseVideo();
+
+              if (anchorMuted) {
+                if (!ytPlayer.isMuted || !ytPlayer.isMuted()) ytPlayer.mute();
+              } else {
+                if (ytPlayer.isMuted && ytPlayer.isMuted()) ytPlayer.unMute();
               }
-              var now = Date.now();
-              if (force || (playing && st === 1 && (now - lastSeekMs) > 1800)) {
-                var cur = ytPlayer.getCurrentTime() || 0;
-                if (force || Math.abs(cur - target) > 0.55) {
-                  var seekPos = Math.max(0, target + (playing ? 0.15 : 0));
-                  ytPlayer.seekTo(seekPos, true);
-                  lastSeekMs = now;
+
+              if (!anchorPlaying) {
+                setYtRate(1.0);
+                if (st === 1) ytPlayer.pauseVideo();
+                var pausedCur = ytPlayer.getCurrentTime() || 0;
+                if (Math.abs(target - pausedCur) > 0.20 && (nowMs - lastHardSeekMs) > 700) {
+                  hardSeekTo(target, nowMs);
+                }
+                if ((nowMs - lastTelemetryMs) >= 220) {
+                  lastTelemetryMs = nowMs;
+                  if (window.__maBridge) window.__maBridge.onTelemetry(Math.round((target - pausedCur) * 1000), 1.0, st);
+                }
+                return;
+              }
+
+              // Playing mode
+              if (st !== 1 && st !== 3) {
+                ytPlayer.playVideo();
+              }
+
+              if (st !== 1) {
+                highDriftSinceMs = 0;
+                if ((nowMs - lastTelemetryMs) >= 220) {
+                  lastTelemetryMs = nowMs;
+                  if (window.__maBridge) window.__maBridge.onTelemetry(0, curRate, st);
+                }
+                return;
+              }
+
+              // Smooth currentTime measurement
+              var raw = ytPlayer.getCurrentTime();
+              if (typeof raw !== 'number' || isNaN(raw)) return;
+              var freshSample = (raw !== lastRawYtTime);
+              if (freshSample) {
+                lastRawYtTime = raw;
+                lastRawWallMs = nowMs;
+              }
+              var dt = Math.min(0.32, Math.max(0, (nowMs - lastRawWallMs) / 1000.0));
+              var smoothCur = raw + dt * curRate;
+              var err = target - smoothCur; // + video behind audio, - video ahead of audio
+              var absErr = Math.abs(err);
+
+              // Auto-calibrate seek latency once playback stabilizes after a hard seek
+              var sinceSeek = nowMs - lastHardSeekMs;
+              if (seekCalibPending && freshSample && sinceSeek >= 380 && sinceSeek <= 1200) {
+                seekCalibPending = false;
+                if (absErr < 1.2) {
+                  seekLatencyEst = Math.max(0.0, Math.min(0.85, seekLatencyEst + err * 0.45));
+                }
+              }
+
+              // Stage 1: Large jump -> compensated hard seek
+              if (absErr > 0.85 && sinceSeek > 1100) {
+                hardSeekTo(target, nowMs);
+              } else if (anchorMuted) {
+                // Stage 2: Zero-rebuffer PLL playback-rate micro-servo (locks < 0.055s!)
+                if (curRate > 1.0 && err <= 0.025) {
+                  // Immediate exit from catch-up right on target (50ms precision!)
+                  setYtRate(1.0);
+                  highDriftSinceMs = 0;
+                } else if (curRate < 1.0 && err >= -0.025) {
+                  // Immediate exit from slow-down right on target
+                  setYtRate(1.0);
+                  highDriftSinceMs = 0;
+                } else if (freshSample && sinceSeek > 280) {
+                  if (err > 0.42) {
+                    setYtRate(1.5);
+                  } else if (err > 0.055) {
+                    setYtRate(1.25);
+                  } else if (err < -0.42) {
+                    setYtRate(0.5);
+                  } else if (err < -0.055) {
+                    setYtRate(0.75);
+                  } else if (absErr <= 0.035) {
+                    setYtRate(1.0);
+                  }
+
+                  // Safety fallback if video ignores setPlaybackRate
+                  if (absErr > 0.24) {
+                    if (highDriftSinceMs === 0) highDriftSinceMs = nowMs;
+                    else if ((nowMs - highDriftSinceMs) > 2600 && sinceSeek > 1500) {
+                      hardSeekTo(target, nowMs);
+                    }
+                  } else {
+                    highDriftSinceMs = 0;
+                  }
+                }
+              } else {
+                // Unmuted YT Audio mode: never pitch-shift; only hard-seek on > 0.40s drift
+                setYtRate(1.0);
+                if (absErr > 0.40 && sinceSeek > 1800) {
+                  hardSeekTo(target, nowMs);
+                }
+              }
+
+              if ((nowMs - lastTelemetryMs) >= 200) {
+                lastTelemetryMs = nowMs;
+                if (window.__maBridge) {
+                  window.__maBridge.onTelemetry(Math.round(err * 1000), curRate, st);
                 }
               }
             } catch (e) {}
           }
 
-          window.__maSync = function(target, playing, force, muted) {
-            applySync(target, playing, force, muted);
+          window.__maAnchor = function(target, playing, force, muted) {
+            var nowMs = performance.now();
+            anchorTarget = Math.max(0, target);
+            anchorPerfMs = nowMs;
+            anchorPlaying = !!playing;
+            anchorMuted = !!muted;
+            if (!ytReady || !ytPlayer) return;
+            try {
+              if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
+              if (force) {
+                var cur = ytPlayer.getCurrentTime() || 0;
+                if (Math.abs(anchorTarget - cur) > 0.35 || !anchorPlaying) {
+                  hardSeekTo(anchorTarget, nowMs);
+                }
+              }
+              pllTick();
+            } catch (e) {}
           };
 
           window.__maLoadVideo = function(vid, target, playing, muted) {
             if (!vid) return;
+            var nowMs = performance.now();
             currentVid = vid;
-            pending = { target: target, playing: playing, muted: muted, force: true };
+            anchorTarget = Math.max(0, target);
+            anchorPerfMs = nowMs;
+            anchorPlaying = !!playing;
+            anchorMuted = !!muted;
+            lastRawYtTime = -1;
+            highDriftSinceMs = 0;
             if (!ytReady || !ytPlayer) return;
             try {
-              if (muted) ytPlayer.mute(); else ytPlayer.unMute();
-              ytPlayer.loadVideoById({ videoId: vid, startSeconds: Math.max(0, target) });
-              lastSeekMs = Date.now();
-              if (!playing) {
+              setYtRate(1.0);
+              if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
+              var startPos = Math.max(0, anchorTarget + (anchorPlaying ? seekLatencyEst : 0));
+              ytPlayer.loadVideoById({ videoId: vid, startSeconds: startPos });
+              lastHardSeekMs = nowMs;
+              seekCalibPending = anchorPlaying;
+              if (!anchorPlaying) {
                 setTimeout(function() { try { ytPlayer.pauseVideo(); } catch(e) {} }, 400);
               }
             } catch (e) {}
@@ -575,18 +869,29 @@ private fun buildYouTubeEmbedHtml(
                 rel: 0,
                 modestbranding: 1,
                 controls: 1,
+                fs: 1,
                 enablejsapi: 1,
-                start: $startSec,
+                start: ${startSec.toInt().coerceAtLeast(0)},
                 origin: '$safeOrigin'
               },
               events: {
                 onReady: function() {
                   ytReady = true;
-                  applySync(pending.target, pending.playing, true, pending.muted);
+                  try {
+                    var rates = ytPlayer.getAvailablePlaybackRates();
+                    if (rates && rates.length) availRates = rates;
+                  } catch (e) {}
+                  var nowMs = performance.now();
+                  var t = getExpectedTarget(nowMs);
+                  if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
+                  hardSeekTo(t, nowMs);
+                  if (anchorPlaying) ytPlayer.playVideo();
+                  setInterval(pllTick, 50);
                 },
                 onStateChange: function(ev) {
-                  if (ev.data === 1 && pending.muted) {
-                    try { ytPlayer.mute(); } catch(e) {}
+                  if (ev.data === 1) {
+                    if (anchorMuted) { try { ytPlayer.mute(); } catch(e) {} }
+                    pllTick();
                   }
                 }
               }
@@ -599,10 +904,74 @@ private fun buildYouTubeEmbedHtml(
     """.trimIndent()
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+private fun attachSharedWebView(container: FrameLayout) {
+    val wv = ActiveVideoBus.webView ?: return
+    if (wv.parent !== container) {
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        container.removeAllViews()
+        container.addView(
+            wv,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        wv.requestLayout()
+    }
+}
+
+private fun detachSharedWebView(container: FrameLayout) {
+    val wv = ActiveVideoBus.webView ?: return
+    if (wv.parent === container) {
+        container.removeView(wv)
+    }
+}
+
+private fun destroySharedWebView() {
+    ActiveVideoBus.webView?.let { wv ->
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        runCatching { wv.removeJavascriptInterface("__maBridge") }
+        wv.stopLoading()
+        wv.loadUrl("about:blank")
+        wv.destroy()
+    }
+    ActiveVideoBus.webView = null
+}
+
+@Composable
+private fun SharedWebViewHostBox(
+    webViewGen: Int,
+    modifier: Modifier = Modifier,
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            FrameLayout(ctx).apply {
+                setBackgroundColor(AndroidColor.BLACK)
+                attachSharedWebView(this)
+            }
+        },
+        update = { frame ->
+            // Read webViewGen so Compose triggers update the instant WebView is created.
+            if (webViewGen >= 0) {
+                attachSharedWebView(frame)
+            }
+        },
+        onRelease = { frame ->
+            detachSharedWebView(frame)
+        },
+    )
+}
+
+/**
+ * Inline slot inside [FullPlayerItem]. Publishes live track metadata to [ActiveVideoBus]
+ * and attaches the shared zero-reload [WebView] when not in fullscreen landscape mode.
+ */
 @Composable
 actual fun SyncedVideoBox(
     modifier: Modifier,
+    playerId: String,
+    positionKey: String,
     title: String,
     artist: String,
     album: String,
@@ -612,186 +981,34 @@ actual fun SyncedVideoBox(
     elapsedSec: Double,
     serverBaseUrl: String,
     authToken: String?,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val trackKey = "$uri|$title|$artist"
+    val uiState by ActiveVideoBus.uiState.collectAsStateWithLifecycle()
 
-    var videos by remember(trackKey) { mutableStateOf<List<VideoCandidate>>(emptyList()) }
-    var loading by remember(trackKey) { mutableStateOf(true) }
-    var retryNonce by remember(trackKey) { mutableIntStateOf(0) }
-    var videoIndex by remember(trackKey) { mutableIntStateOf(0) }
-    var videoMuted by remember { mutableStateOf(true) }
-    var videoOffset by remember(trackKey) { mutableDoubleStateOf(0.0) }
-    var fullscreen by remember { mutableStateOf(false) }
-
-    val activeVideo = videos.getOrNull(videoIndex)
-    val originUrl = remember(serverBaseUrl) {
-        serverBaseUrl.trimEnd('/').takeIf { it.startsWith("https://") } ?: "https://ma.bhavin.lat"
-    }
-
-    LaunchedEffect(trackKey, retryNonce) {
-        loading = true
-        val fetched = fetchVideoCandidates(
-            serverBaseUrl = serverBaseUrl,
-            authToken = authToken,
-            uri = uri,
+    SideEffect {
+        ActiveVideoBus.data.value = ActiveVideoData(
+            playerId = playerId,
+            positionKey = positionKey,
             title = title,
             artist = artist,
             album = album,
+            uri = uri,
             durationSec = durationSec,
-        )
-        videos = fetched
-        videoIndex = 0
-        videoOffset = fetched.firstOrNull()?.let { loadSavedOffset(context, it.id) } ?: 0.0
-        loading = false
-    }
-
-    LaunchedEffect(activeVideo?.id) {
-        val vid = activeVideo?.id ?: return@LaunchedEffect
-        videoOffset = loadSavedOffset(context, vid)
-    }
-
-    fun updateOffset(delta: Double) {
-        val vid = activeVideo?.id ?: return
-        val next = round((videoOffset + delta) * 100.0) / 100.0
-        videoOffset = next
-        saveVideoOffset(context, vid, next)
-    }
-
-    if (fullscreen) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "Playing in Fullscreen…",
-                color = Color(0xFFAAAAAA),
-                fontSize = 13.sp,
-            )
-        }
-        Dialog(
-            onDismissRequest = { fullscreen = false },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-            ),
-        ) {
-            SyncedVideoPlayerSurface(
-                modifier = Modifier.fillMaxSize(),
-                activeVideo = activeVideo,
-                loading = loading,
-                videoCount = videos.size,
-                videoIndex = videoIndex,
-                videoMuted = videoMuted,
-                videoOffset = videoOffset,
-                isPlaying = isPlaying,
-                elapsedSec = elapsedSec,
-                originUrl = originUrl,
-                isFullscreen = true,
-                onToggleMute = { videoMuted = !videoMuted },
-                onNudge = { updateOffset(it) },
-                onNextVideo = { if (videos.isNotEmpty()) videoIndex = (videoIndex + 1) % videos.size },
-                onRetry = { retryNonce++ },
-                onToggleFullscreen = { fullscreen = false },
-                onClose = {
-                    fullscreen = false
-                    onClose()
-                },
-            )
-        }
-    } else {
-        SyncedVideoPlayerSurface(
-            modifier = modifier,
-            activeVideo = activeVideo,
-            loading = loading,
-            videoCount = videos.size,
-            videoIndex = videoIndex,
-            videoMuted = videoMuted,
-            videoOffset = videoOffset,
             isPlaying = isPlaying,
             elapsedSec = elapsedSec,
-            originUrl = originUrl,
-            isFullscreen = false,
-            onToggleMute = { videoMuted = !videoMuted },
-            onNudge = { updateOffset(it) },
-            onNextVideo = { if (videos.isNotEmpty()) videoIndex = (videoIndex + 1) % videos.size },
-            onRetry = { retryNonce++ },
-            onToggleFullscreen = { fullscreen = true },
+            serverBaseUrl = serverBaseUrl,
+            authToken = authToken,
+            onPlayPause = onPlayPause,
+            onNext = onNext,
+            onPrevious = onPrevious,
             onClose = onClose,
         )
     }
-}
 
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun SyncedVideoPlayerSurface(
-    modifier: Modifier,
-    activeVideo: VideoCandidate?,
-    loading: Boolean,
-    videoCount: Int,
-    videoIndex: Int,
-    videoMuted: Boolean,
-    videoOffset: Double,
-    isPlaying: Boolean,
-    elapsedSec: Double,
-    originUrl: String,
-    isFullscreen: Boolean,
-    onToggleMute: () -> Unit,
-    onNudge: (Double) -> Unit,
-    onNextVideo: () -> Unit,
-    onRetry: () -> Unit,
-    onToggleFullscreen: () -> Unit,
-    onClose: () -> Unit,
-) {
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var loadedVideoId by remember { mutableStateOf<String?>(null) }
-    var htmlInitialized by remember { mutableStateOf(false) }
-
-    LaunchedEffect(activeVideo?.id) {
-        val vid = activeVideo?.id ?: return@LaunchedEffect
-        val wv = webViewRef ?: return@LaunchedEffect
-        val startTarget = (elapsedSec + videoOffset).coerceAtLeast(0.0)
-        if (!htmlInitialized) {
-            val html = buildYouTubeEmbedHtml(
-                videoId = vid,
-                startSec = startTarget.toInt(),
-                muted = videoMuted,
-                isPlaying = isPlaying,
-                origin = originUrl,
-            )
-            wv.loadDataWithBaseURL(originUrl, html, "text/html", "utf-8", null)
-            htmlInitialized = true
-            loadedVideoId = vid
-        } else if (loadedVideoId != vid) {
-            val safeId = vid.replace(Regex("[^A-Za-z0-9_-]"), "")
-            wv.evaluateJavascript(
-                "window.__maLoadVideo && window.__maLoadVideo('$safeId', ${String.format(Locale.US, "%.2f", startTarget)}, $isPlaying, $videoMuted);",
-                null,
-            )
-            loadedVideoId = vid
-        }
-    }
-
-    LaunchedEffect(elapsedSec, isPlaying, videoOffset, videoMuted, loadedVideoId) {
-        val wv = webViewRef ?: return@LaunchedEffect
-        if (!htmlInitialized || loadedVideoId == null) return@LaunchedEffect
-        val target = (elapsedSec + videoOffset).coerceAtLeast(0.0)
-        wv.evaluateJavascript(
-            "window.__maSync && window.__maSync(${String.format(Locale.US, "%.2f", target)}, $isPlaying, false, $videoMuted);",
-            null,
-        )
-    }
-
-    fun forceResync(extraDelta: Double = 0.0) {
-        val target = (elapsedSec + videoOffset + extraDelta).coerceAtLeast(0.0)
-        webViewRef?.evaluateJavascript(
-            "window.__maSync && window.__maSync(${String.format(Locale.US, "%.2f", target)}, $isPlaying, true, $videoMuted);",
-            null,
-        )
-    }
+    val activeVideo = uiState.videos.getOrNull(uiState.videoIndex)
 
     Column(
         modifier = modifier
@@ -804,140 +1021,568 @@ private fun SyncedVideoPlayerSurface(
                 .weight(1f),
             contentAlignment = Alignment.Center,
         ) {
-            if (activeVideo != null) {
-                DisposableEffect(Unit) {
-                    onDispose {
-                        webViewRef?.let { wv ->
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            wv.destroy()
-                        }
-                        webViewRef = null
-                        htmlInitialized = false
-                        loadedVideoId = null
-                    }
-                }
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            setBackgroundColor(AndroidColor.BLACK)
-                            keepScreenOn = true
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.mediaPlaybackRequiresUserGesture = false
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            webChromeClient = WebChromeClient()
-                            webViewClient = WebViewClient()
-                            webViewRef = this
-                            val startTarget = (elapsedSec + videoOffset).coerceAtLeast(0.0)
-                            val html = buildYouTubeEmbedHtml(
-                                videoId = activeVideo.id,
-                                startSec = startTarget.toInt(),
-                                muted = videoMuted,
-                                isPlaying = isPlaying,
-                                origin = originUrl,
-                            )
-                            loadDataWithBaseURL(originUrl, html, "text/html", "utf-8", null)
-                            htmlInitialized = true
-                            loadedVideoId = activeVideo.id
-                        }
-                    },
-                )
-            } else if (loading) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(
-                        color = SpotifyGreen,
-                        modifier = Modifier.size(32.dp),
-                        strokeWidth = 3.dp,
-                    )
+            when {
+                uiState.isFullscreen -> {
                     Text(
-                        text = "Finding synced video…",
-                        color = Color(0xFFCCCCCC),
+                        text = "Playing in Landscape Fullscreen…",
+                        color = Color(0xFF888888),
                         fontSize = 12.sp,
                     )
                 }
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(16.dp),
-                ) {
-                    Text(
-                        text = "No YouTube video found",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
+
+                activeVideo != null -> {
+                    SharedWebViewHostBox(
+                        webViewGen = uiState.webViewGen,
+                        modifier = Modifier.fillMaxSize(),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SyncPill("Retry") { onRetry() }
-                        SyncPill("Show Art", active = true) { onClose() }
+                }
+
+                uiState.loading -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = SpotifyGreen,
+                            modifier = Modifier.size(32.dp),
+                            strokeWidth = 3.dp,
+                        )
+                        Text(
+                            text = "Finding synced video…",
+                            color = Color(0xFFCCCCCC),
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+
+                else -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
+                    ) {
+                        Text(
+                            text = "No YouTube video found",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SyncPill("Retry") { ActiveVideoBus.actions?.retry() }
+                            SyncPill("Show Art", active = true) { ActiveVideoBus.actions?.closeVideo() }
+                        }
                     }
                 }
             }
         }
 
-        // Compact native sync & control strip below the video
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF141414))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp, vertical = if (isFullscreen) 10.dp else 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            SyncPill(if (videoMuted) "FLAC" else "YT Audio", active = videoMuted) {
-                onToggleMute()
-                forceResync()
-            }
-            SyncPill("−5s") {
-                onNudge(-5.0)
-                forceResync(-5.0)
-            }
-            SyncPill("−1s") {
-                onNudge(-1.0)
-                forceResync(-1.0)
-            }
-            SyncPill("−.25") {
-                onNudge(-0.25)
-                forceResync(-0.25)
-            }
-            Text(
-                text = formatOffsetLabel(videoOffset),
-                color = SpotifyBrightGreen,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Clip,
-                modifier = Modifier.padding(horizontal = 2.dp),
+        if (!uiState.isFullscreen) {
+            VideoSyncControlBar(
+                uiState = uiState,
+                isPlaying = isPlaying,
+                isFullscreen = false,
+                onPlayPause = onPlayPause,
+                onNext = onNext,
+                onPrevious = onPrevious,
+                onHideControls = null,
             )
-            SyncPill("+.25") {
-                onNudge(0.25)
-                forceResync(0.25)
-            }
-            SyncPill("+1s") {
-                onNudge(1.0)
-                forceResync(1.0)
-            }
-            SyncPill("+5s") {
-                onNudge(5.0)
-                forceResync(5.0)
-            }
-            SyncPill("⟳") { forceResync() }
-            if (videoCount > 1) {
-                SyncPill("Alt ${videoIndex + 1}/$videoCount") { onNextVideo() }
-            }
-            SyncPill(if (isFullscreen) "✕ Exit Full" else "⛶ Full", active = isFullscreen) {
-                onToggleFullscreen()
-            }
-            SyncPill("✕ Art") { onClose() }
         }
+    }
+}
+
+/**
+ * Root-level video engine & edge-to-edge fullscreen landscape overlay mounted in [App].
+ * Lives ABOVE [AdaptiveNavigationBarLayout], so rotating a phone between Portrait (narrow)
+ * and Landscape (wide) NEVER destroys the WebView, NEVER reloads YouTube, and keeps AV sync
+ * locked below 0.2s straight through rotation.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+actual fun FullscreenVideoHost() {
+    val activePlayerId by SyncedVideoSession.activePlayerId.collectAsStateWithLifecycle()
+    val activeData by ActiveVideoBus.data.collectAsStateWithLifecycle()
+
+    if (activePlayerId == null) {
+        LaunchedEffect(Unit) {
+            VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
+            destroySharedWebView()
+            ActiveVideoBus.data.value = null
+            ActiveVideoBus.actions = null
+            ActiveVideoBus.uiState.value = VideoEngineUiState()
+        }
+        return
+    }
+
+    val data = activeData ?: return
+    val context = LocalContext.current
+    val view = LocalView.current
+    val configuration = LocalConfiguration.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val positionTracker = remember {
+        runCatching { GlobalContext.getOrNull()?.getOrNull<PlayerPositionTracker>() }.getOrNull()
+    }
+
+    val isCompactPhone = configuration.smallestScreenWidthDp <= COMPACT_PHONE_MAX_SW_DP
+    val isDeviceLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val latestDeviceLandscape by rememberUpdatedState(isDeviceLandscape)
+
+    var manualFullscreen by remember { mutableStateOf(false) }
+    var portraitHold by remember { mutableStateOf(false) }
+    var wasPhysicallyLandscape by remember { mutableStateOf(false) }
+    var controlsHidden by remember { mutableStateOf(false) }
+
+    val isFullscreen = manualFullscreen || (isCompactPhone && isDeviceLandscape && !portraitHold)
+
+    var videos by remember(data.trackKey) { mutableStateOf<List<VideoCandidate>>(emptyList()) }
+    var loading by remember(data.trackKey) { mutableStateOf(true) }
+    var retryNonce by remember(data.trackKey) { mutableIntStateOf(0) }
+    var videoIndex by remember(data.trackKey) { mutableIntStateOf(0) }
+    var videoMuted by remember { mutableStateOf(true) }
+    var videoOffset by remember(data.trackKey) { mutableDoubleStateOf(0.0) }
+    var htmlInitialized by remember { mutableStateOf(false) }
+    var loadedVideoId by remember { mutableStateOf<String?>(null) }
+    var webViewGen by remember { mutableIntStateOf(0) }
+    var driftMs by remember { mutableStateOf<Int?>(null) }
+    var pllRate by remember { mutableDoubleStateOf(1.0) }
+    var ytState by remember { mutableIntStateOf(-1) }
+
+    val activeVideo = videos.getOrNull(videoIndex)
+    val originUrl = remember(data.serverBaseUrl) {
+        data.serverBaseUrl.trimEnd('/').takeIf { it.startsWith("https://") } ?: "https://ma.bhavin.lat"
+    }
+
+    fun currentAudioPosAndPlaying(): Pair<Double, Boolean> {
+        val pos = positionTracker?.effectiveSec(data.positionKey) ?: data.elapsedSec
+        val frozen = positionTracker?.isFrozenUntilConfirmed(data.positionKey) == true
+        return pos to (data.isPlaying && !frozen)
+    }
+
+    fun pushAnchorJs(force: Boolean, overrideOffset: Double = videoOffset, overrideMuted: Boolean = videoMuted) {
+        val wv = ActiveVideoBus.webView ?: return
+        if (!htmlInitialized || loadedVideoId == null) return
+        val (audioPos, effPlaying) = currentAudioPosAndPlaying()
+        val target = (audioPos + overrideOffset).coerceAtLeast(0.0)
+        wv.evaluateJavascript(
+            "window.__maAnchor && window.__maAnchor(${String.format(Locale.US, "%.3f", target)}, $effPlaying, $force, $overrideMuted);",
+            null,
+        )
+    }
+
+    fun exitFullscreenInternal() {
+        manualFullscreen = false
+        wasPhysicallyLandscape = false
+        controlsHidden = false
+        if (isCompactPhone && isDeviceLandscape) {
+            portraitHold = true
+        }
+    }
+
+    fun enterFullscreenInternal() {
+        portraitHold = false
+        manualFullscreen = true
+        controlsHidden = false
+    }
+
+    // Bind orientation mode cleanly for MainActivity
+    LaunchedEffect(manualFullscreen, portraitHold, isCompactPhone) {
+        VideoOrientationController.mode.value = when {
+            manualFullscreen -> VideoOrientationMode.FORCE_LANDSCAPE
+            portraitHold -> VideoOrientationMode.FORCE_PORTRAIT
+            isCompactPhone -> VideoOrientationMode.SENSOR_AUTO
+            else -> VideoOrientationMode.NORMAL
+        }
+    }
+
+    // Physical accelerometer listener (YouTube-style smart auto-exit & portraitHold unlock)
+    DisposableEffect(context) {
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val isUpright = orientation <= 28 || orientation >= 332
+                val isSideways = orientation in 62..118 || orientation in 242..298
+                if (isSideways) {
+                    if (manualFullscreen) wasPhysicallyLandscape = true
+                } else if (isUpright) {
+                    if (portraitHold && !latestDeviceLandscape) {
+                        portraitHold = false
+                    }
+                    if (manualFullscreen && wasPhysicallyLandscape) {
+                        manualFullscreen = false
+                        wasPhysicallyLandscape = false
+                    }
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) listener.enable()
+        onDispose {
+            listener.disable()
+            VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
+            destroySharedWebView()
+            ActiveVideoBus.actions = null
+        }
+    }
+
+    // Immersive system bar hide/restore when fullscreen
+    DisposableEffect(isFullscreen) {
+        val window = context.findActivity()?.window
+        if (isFullscreen && window != null) {
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (isFullscreen && window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    val currentUiState = VideoEngineUiState(
+        loading = loading,
+        videos = videos,
+        videoIndex = videoIndex,
+        videoOffset = videoOffset,
+        videoMuted = videoMuted,
+        driftMs = driftMs,
+        pllRate = pllRate,
+        ytState = ytState,
+        isFullscreen = isFullscreen,
+        webViewGen = webViewGen,
+    )
+
+    // Expose actions to both inline & fullscreen bars
+    SideEffect {
+        ActiveVideoBus.actions = object : VideoEngineActions {
+            override fun toggleMute() {
+                val next = !videoMuted
+                videoMuted = next
+                pushAnchorJs(force = false, overrideMuted = next)
+            }
+
+            override fun nudge(delta: Double) {
+                val vid = activeVideo?.id ?: return
+                val next = round((videoOffset + delta) * 100.0) / 100.0
+                videoOffset = next
+                saveVideoOffset(context, vid, next)
+                // Small fine nudges (<= 0.5s) glide smoothly via PLL with ZERO rebuffer!
+                pushAnchorJs(force = abs(delta) >= 0.8, overrideOffset = next)
+            }
+
+            override fun resetOffset() {
+                val vid = activeVideo?.id ?: return
+                videoOffset = 0.0
+                saveVideoOffset(context, vid, 0.0)
+                pushAnchorJs(force = true, overrideOffset = 0.0)
+            }
+
+            override fun forceResync() {
+                pushAnchorJs(force = true)
+            }
+
+            override fun nextVideo() {
+                if (videos.isNotEmpty()) {
+                    videoIndex = (videoIndex + 1) % videos.size
+                }
+            }
+
+            override fun retry() {
+                retryNonce++
+            }
+
+            override fun enterFullscreen() = enterFullscreenInternal()
+            override fun exitFullscreen() = exitFullscreenInternal()
+            override fun closeVideo() {
+                manualFullscreen = false
+                portraitHold = false
+                VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
+                SyncedVideoSession.close()
+                data.onClose()
+            }
+        }
+
+        ActiveVideoBus.uiState.value = currentUiState
+    }
+
+    // Fetch candidate YouTube videos for current track
+    LaunchedEffect(data.trackKey, retryNonce) {
+        loading = true
+        val fetched = fetchVideoCandidates(
+            serverBaseUrl = data.serverBaseUrl,
+            authToken = data.authToken,
+            uri = data.uri,
+            title = data.title,
+            artist = data.artist,
+            album = data.album,
+            durationSec = data.durationSec,
+        )
+        videos = fetched
+        videoIndex = 0
+        videoOffset = fetched.firstOrNull()?.let { loadSavedOffset(context, it.id) } ?: 0.0
+        loading = false
+    }
+
+    // Create shared WebView once & load / swap videos with zero recreation
+    LaunchedEffect(activeVideo?.id) {
+        val vid = activeVideo?.id ?: return@LaunchedEffect
+        videoOffset = loadSavedOffset(context, vid)
+        val (audioPos, effPlaying) = currentAudioPosAndPlaying()
+        val startTarget = (audioPos + videoOffset).coerceAtLeast(0.0)
+
+        var wv = ActiveVideoBus.webView
+        if (wv == null) {
+            val bridge = SyncTelemetryBridge(mainHandler) { dMs, r, st ->
+                driftMs = dMs
+                pllRate = r
+                ytState = st
+            }
+            wv = WebView(context).apply {
+                setBackgroundColor(AndroidColor.BLACK)
+                keepScreenOn = true
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                addJavascriptInterface(bridge, "__maBridge")
+                webChromeClient = object : WebChromeClient() {
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                        callback?.onCustomViewHidden()
+                        enterFullscreenInternal()
+                    }
+
+                    override fun onHideCustomView() {
+                        exitFullscreenInternal()
+                    }
+                }
+                webViewClient = WebViewClient()
+            }
+            ActiveVideoBus.webView = wv
+            htmlInitialized = false
+            loadedVideoId = null
+            webViewGen++
+        }
+
+        if (!htmlInitialized) {
+            val html = buildYouTubeEmbedHtml(
+                videoId = vid,
+                startSec = startTarget,
+                muted = videoMuted,
+                isPlaying = effPlaying,
+                origin = originUrl,
+            )
+            wv.loadDataWithBaseURL(originUrl, html, "text/html", "utf-8", null)
+            htmlInitialized = true
+            loadedVideoId = vid
+        } else if (loadedVideoId != vid) {
+            val safeId = vid.replace(Regex("[^A-Za-z0-9_-]"), "")
+            wv.evaluateJavascript(
+                "window.__maLoadVideo && window.__maLoadVideo('$safeId', ${String.format(Locale.US, "%.3f", startTarget)}, $effPlaying, $videoMuted);",
+                null,
+            )
+            loadedVideoId = vid
+        }
+    }
+
+    // High-precision master clock pump:
+    // 1. Subscribes directly to PlayerPositionTracker.observeAnchor(positionKey) for ~1ms reaction
+    //    on seeks, pauses, track changes, and Sendspin confirmPlaying() releases.
+    // 2. Pumps 250ms exact wall-interpolated heartbeats so JS PLL stays locked < 50ms.
+    LaunchedEffect(data.positionKey, data.isPlaying, videoOffset, videoMuted, loadedVideoId, htmlInitialized) {
+        if (!htmlInitialized || loadedVideoId == null) return@LaunchedEffect
+        pushAnchorJs(force = false)
+
+        if (positionTracker != null) {
+            launch {
+                positionTracker.observeAnchor(data.positionKey).collect {
+                    pushAnchorJs(force = false)
+                }
+            }
+        }
+        while (isActive) {
+            delay(250L)
+            pushAnchorJs(force = false)
+        }
+    }
+
+    // Fallback sync whenever Compose-level elapsedSec updates (e.g., if positionTracker unavailable)
+    LaunchedEffect(data.elapsedSec) {
+        if (positionTracker == null && htmlInitialized && loadedVideoId != null) {
+            pushAnchorJs(force = false)
+        }
+    }
+
+    BackHandler(enabled = isFullscreen) {
+        exitFullscreenInternal()
+    }
+
+    if (isFullscreen) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            if (activeVideo != null) {
+                SharedWebViewHostBox(
+                    webViewGen = webViewGen,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (loading) {
+                        CircularProgressIndicator(color = SpotifyGreen)
+                    } else {
+                        Text(text = "No YouTube video found", color = Color.White, fontSize = 14.sp)
+                    }
+                }
+            }
+
+            if (controlsHidden) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(14.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.68f))
+                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                        .clickable { controlsHidden = false }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SyncTelemetryDot(driftMs = driftMs, pllRate = pllRate, ytState = ytState)
+                    Text(
+                        text = "⚙ Controls",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.78f)),
+                ) {
+                    VideoSyncControlBar(
+                        uiState = currentUiState,
+                        isPlaying = data.isPlaying,
+                        isFullscreen = true,
+                        onPlayPause = data.onPlayPause,
+                        onNext = data.onNext,
+                        onPrevious = data.onPrevious,
+                        onHideControls = { controlsHidden = true },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncTelemetryDot(
+    driftMs: Int?,
+    pllRate: Double,
+    ytState: Int,
+) {
+    val absMs = driftMs?.let { abs(it) }
+    val color = when {
+        ytState != 1 || absMs == null -> Color(0xFF9E9EA6)
+        absMs < 180 -> SpotifyBrightGreen
+        absMs < 450 -> AudiophileGold
+        else -> Color(0xFFFF6B57)
+    }
+    val rateMark = if (ytState == 1 && abs(pllRate - 1.0) > 0.02) "⚡" else ""
+    val label = when {
+        ytState != 1 || absMs == null -> "● Sync…"
+        else -> "● ${absMs}ms$rateMark"
+    }
+    Text(
+        text = label,
+        color = color,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun VideoSyncControlBar(
+    uiState: VideoEngineUiState,
+    isPlaying: Boolean,
+    isFullscreen: Boolean,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit,
+    onHideControls: (() -> Unit)?,
+) {
+    val actions = ActiveVideoBus.actions
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isFullscreen) Color.Transparent else Color(0xFF141414))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = if (isFullscreen) 8.dp else 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (isFullscreen) {
+            SyncPill("⏮") { onPrevious() }
+            SyncPill(if (isPlaying) "⏸" else "▶", active = isPlaying) { onPlayPause() }
+            SyncPill("⏭") { onNext() }
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF1E1E22))
+                .clickable { actions?.forceResync() }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        ) {
+            SyncTelemetryDot(
+                driftMs = uiState.driftMs,
+                pllRate = uiState.pllRate,
+                ytState = uiState.ytState,
+            )
+        }
+        SyncPill(if (uiState.videoMuted) "FLAC" else "YT Audio", active = uiState.videoMuted) {
+            actions?.toggleMute()
+        }
+        SyncPill("−5s") { actions?.nudge(-5.0) }
+        SyncPill("−1s") { actions?.nudge(-1.0) }
+        SyncPill("−.1s") { actions?.nudge(-0.1) }
+        Text(
+            text = formatOffsetLabel(uiState.videoOffset),
+            color = SpotifyBrightGreen,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .clickable { actions?.resetOffset() }
+                .padding(horizontal = 3.dp, vertical = 2.dp),
+        )
+        SyncPill("+.1s") { actions?.nudge(0.1) }
+        SyncPill("+1s") { actions?.nudge(1.0) }
+        SyncPill("+5s") { actions?.nudge(5.0) }
+        SyncPill("⟳") { actions?.forceResync() }
+        if (uiState.videos.size > 1) {
+            SyncPill("Alt ${uiState.videoIndex + 1}/${uiState.videos.size}") {
+                actions?.nextVideo()
+            }
+        }
+        if (isFullscreen) {
+            onHideControls?.let { hide ->
+                SyncPill("▾ Hide") { hide() }
+            }
+            SyncPill("✕ Exit Full", active = true) { actions?.exitFullscreen() }
+        } else {
+            SyncPill("⛶ Full") { actions?.enterFullscreen() }
+        }
+        SyncPill("✕ Art") { actions?.closeVideo() }
     }
 }
 
@@ -1083,7 +1728,6 @@ actual fun NowPlayingExploreSheet(
                 .fillMaxHeight(0.86f)
                 .padding(horizontal = 16.dp),
         ) {
-            // Header
             Text(
                 text = title.ifBlank { "Now Playing" },
                 color = Color.White,
@@ -1105,7 +1749,6 @@ actual fun NowPlayingExploreSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            // Spotify/Wavio-style pill tab strip
             val tabs = buildList {
                 add("lyrics" to "Lyrics")
                 add("story" to "Song & Movie")
@@ -1162,7 +1805,6 @@ actual fun NowPlayingExploreSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            // Tab body
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1470,7 +2112,6 @@ private fun AudiophileTabContent(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Live Signal Path hero banner
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1518,7 +2159,6 @@ private fun AudiophileTabContent(
             )
         }
 
-        // Toggle card
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1556,7 +2196,6 @@ private fun AudiophileTabContent(
             )
         }
 
-        // Signal chain details
         Column(
             modifier = Modifier
                 .fillMaxWidth()

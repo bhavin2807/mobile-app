@@ -82,6 +82,7 @@ import io.music_assistant.client.ui.compose.common.viewmodel.ActionsViewModel
 import io.music_assistant.client.ui.compose.home.players.DspSettingsViewModel
 import io.music_assistant.client.ui.compose.home.players.PlayerSheetStart
 import io.music_assistant.client.ui.compose.home.players.PlayersPager
+import io.music_assistant.client.ui.compose.home.players.SyncedVideoSession
 import io.music_assistant.client.ui.compose.home.players.QueueDjViewModel
 import io.music_assistant.client.ui.compose.home.players.RemoteVolumeOverlay
 import io.music_assistant.client.ui.compose.home.players.SelectPlayerSheet
@@ -212,6 +213,9 @@ fun MainNavigationRoot(
     }
 
     var playerExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(playerExpanded) {
+        if (!playerExpanded) SyncedVideoSession.close()
+    }
 
     val onExpandPlayer = remember { { expanded: Boolean -> playerExpanded = expanded } }
 

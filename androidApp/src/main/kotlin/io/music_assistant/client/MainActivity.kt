@@ -22,6 +22,9 @@ import io.music_assistant.client.services.MainMediaPlaybackService
 import io.music_assistant.client.services.isAnyQueueItemPlaying
 import io.music_assistant.client.settings.SettingsRepository
 import io.music_assistant.client.ui.compose.App
+import io.music_assistant.client.ui.compose.home.players.VideoOrientationController
+import io.music_assistant.client.ui.compose.home.players.VideoOrientationMode
+import kotlinx.coroutines.flow.combine
 import org.koin.android.ext.android.inject
 
 class MainActivity : ComponentActivity() {
@@ -42,17 +45,28 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        // Lock orientation on compact devices, unless the user opted out. The
-        // manifest declares no screenOrientation, so re-applying this live only
-        // triggers a configuration change the activity already handles itself.
-        settings.allowLandscapeOnAllDevices.asLiveData()
-            .observe(this) { allowLandscape ->
-                requestedOrientation = if (!allowLandscape && isCompactDevice()) {
+        // Lock orientation on compact devices, unless the user opted out OR Synced Video mode
+        // is active (which unlocks sensor rotation so turning the phone sideways switches to
+        // edge-to-edge landscape fullscreen video seamlessly).
+        combine(
+            settings.allowLandscapeOnAllDevices,
+            VideoOrientationController.mode,
+        ) { allowLandscape, videoMode ->
+            when (videoMode) {
+                VideoOrientationMode.FORCE_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                VideoOrientationMode.FORCE_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                VideoOrientationMode.SENSOR_AUTO -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                VideoOrientationMode.NORMAL -> if (!allowLandscape && isCompactDevice()) {
                     ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 } else {
                     ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }
+        }.asLiveData().observe(this) { targetOrientation ->
+            if (requestedOrientation != targetOrientation) {
+                requestedOrientation = targetOrientation
+            }
+        }
 
         // Provide OAuthHandler to AuthenticationManager
         authManager.oauthHandler = oauthHandler
