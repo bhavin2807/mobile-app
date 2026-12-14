@@ -15,16 +15,13 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    runs-on: macos-26
+    timeout-minutes: 60
 
     steps:
       - name: Select latest Xcode 16.4+
         run: |
           ls -d /Applications/Xcode*.app
-          LATEST=$(ls -d /Applications/Xcode_16.4*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -n 1)
-          echo "Using Xcode: $LATEST"
-          sudo xcode-select -s "$LATEST/Contents/Developer"
           xcodebuild -version
 
       - name: Checkout repository
@@ -72,6 +69,9 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName MA Video" iosApp/iosApp/Info.plist
 
       - name: Archive unsigned iOS arm64 app
+        env:
+          ORG_GRADLE_PROJECT_kotlin_daemon_jvmargs: "-Xmx4g"
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dkotlin.daemon.jvmargs=-Xmx4g"
         run: |
           set -euo pipefail
           xcodebuild \
