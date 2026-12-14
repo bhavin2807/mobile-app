@@ -359,10 +359,28 @@ fun FullPlayerItem(
     navigateToItem: (AppMediaItem) -> Unit = {},
     // The chooser for a multi-artist track lives in the dialog host, outside the pager.
     onChooseArtist: () -> Unit = {},
+    videoServerBaseUrl: String? = null,
+    videoAuthToken: String? = null,
 ) {
     val currentMedia = item.player.currentMedia
+    val poweredOff = item.player.isPoweredOff
     val onPrimaryContainer = MaterialTheme.colorScheme.onPrimaryContainer
     val controlTint = colors.controlTint
+    var videoMode by remember(item.player.id) { mutableStateOf(false) }
+
+    // Live position from PlayerPositionTracker — single source of truth shared
+    // with notification, Android Auto, and synced YouTube video.
+    val displayPosition = livePositionFlow
+        ?.collectAsStateWithLifecycle(initialValue = item.queueInfo?.elapsedTime ?: 0.0)
+        ?.value?.toFloat()
+        ?: item.queueInfo?.elapsedTime?.toFloat()
+        ?: 0f
+
+    LaunchedEffect(poweredOff, currentMedia == null) {
+        if (poweredOff || currentMedia == null) {
+            videoMode = false
+        }
+    }
 
     // Across a horizontal fold the artwork ends above the crease, which leaves the controls, pushed
     // down by SpaceBetween, on the lower half. Without a fold the position is not measured, so a drag
@@ -393,32 +411,66 @@ fun FullPlayerItem(
                 .background(colors.dominant.alphaOn(currentMedia != null)),
             contentAlignment = Alignment.Center,
         ) {
-            currentMedia?.imageUrl?.let {
-                val placeholder =
-                    rememberPlaceholderPainter(
-                        backgroundColor = colors.dominant,
-                        iconColor = onPrimaryContainer,
-                        icon = artworkIcon ?: currentMedia.defaultIcon,
-                    )
-                AsyncImage(
-                    placeholder = placeholder,
-                    fallback = placeholder,
-                    error = placeholder,
-                    model = rememberArtworkRequest(it),
-                    contentDescription = currentMedia.title,
-                    contentScale = ContentScale.Crop,
+            if (videoMode && isSyncedVideoSupported && currentMedia != null && !poweredOff) {
+                SyncedVideoBox(
                     modifier = Modifier.fillMaxSize(),
+                    title = currentMedia.title.orEmpty(),
+                    artist = currentMedia.artist.orEmpty(),
+                    album = currentMedia.album.orEmpty(),
+                    uri = currentMedia.uri.orEmpty(),
+                    durationSec = (currentMedia.duration ?: 0.0).toInt(),
+                    isPlaying = item.player.isPlaying,
+                    elapsedSec = displayPosition.toDouble(),
+                    serverBaseUrl = videoServerBaseUrl ?: "https://ma.bhavin.lat",
+                    authToken = videoAuthToken,
+                    onClose = { videoMode = false },
                 )
-            } ?: Icon(
-                imageVector = artworkIcon ?: currentMedia?.defaultIcon ?: AlbumIcon,
-                contentDescription = null,
-                modifier = Modifier.size(120.dp),
-                tint = onPrimaryContainer,
-            )
+            } else {
+                currentMedia?.imageUrl?.let {
+                    val placeholder =
+                        rememberPlaceholderPainter(
+                            backgroundColor = colors.dominant,
+                            iconColor = onPrimaryContainer,
+                            icon = artworkIcon ?: currentMedia.defaultIcon,
+                        )
+                    AsyncImage(
+                        placeholder = placeholder,
+                        fallback = placeholder,
+                        error = placeholder,
+                        model = rememberArtworkRequest(it),
+                        contentDescription = currentMedia.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } ?: Icon(
+                    imageVector = artworkIcon ?: currentMedia?.defaultIcon ?: AlbumIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(120.dp),
+                    tint = onPrimaryContainer,
+                )
+
+                if (isSyncedVideoSupported && currentMedia != null && !poweredOff && !currentMedia.title.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.Black.copy(alpha = 0.72f))
+                            .clickable { videoMode = true }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "▶ Video",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                    }
+                }
+            }
         }
 
         // Track info
-        val poweredOff = item.player.isPoweredOff
         val (trackName, trackContentDescription) = item.player.dormantLabel()
             ?.let { it to it }
             // An input of the device, such as a TV input, can report no title: name the source.
@@ -428,15 +480,6 @@ fun FullPlayerItem(
 
         // Powered off: present the "no media" state — disabled slider, empty time labels.
         val duration = if (poweredOff) null else currentMedia?.duration?.takeIf { it > 0 }?.toFloat()
-
-        // Live position from PlayerPositionTracker — single source of truth shared
-        // with notification + Android Auto. Recomposition scope is limited to this
-        // slider; the marquee/art/controls only recompose on real state changes.
-        val displayPosition = livePositionFlow
-            ?.collectAsStateWithLifecycle(initialValue = item.queueInfo?.elapsedTime ?: 0.0)
-            ?.value?.toFloat()
-            ?: item.queueInfo?.elapsedTime?.toFloat()
-            ?: 0f
 
         // Chapter presentation maps the slider/subtitle to the active chapter.
         // Domain positions, seeks, and tracker values remain absolute.

@@ -90,6 +90,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.window.core.layout.WindowSizeClass
 import io.music_assistant.client.api.DeepLinkBus
+import io.music_assistant.client.api.ServiceClient
+import io.music_assistant.client.utils.SessionState
 import io.music_assistant.client.data.announcement.AnnouncementRepository
 import io.music_assistant.client.data.hasFavoritableStreamTrack
 import io.music_assistant.client.data.model.client.AppMediaItemFixtures
@@ -270,6 +272,23 @@ fun PlayersPager(
         val grantedScopes = LocalGrantedScopes.current
         val deviceAudioRouter = koinInject<DeviceAudioRouter>()
         val deviceAudio = rememberDeviceAudioShareUi(state.playerData, deviceAudioRouter)
+        val serviceClient = koinInject<ServiceClient>()
+        val sessionState by serviceClient.sessionState.collectAsStateWithLifecycle()
+        val videoServerBaseUrl = remember(sessionState) {
+            val raw = when (val s = sessionState) {
+                is SessionState.Connected.Direct -> s.connectionInfo.webUrl
+                is SessionState.Reconnecting.Direct -> s.connectionInfo.webUrl
+                else -> null
+            }
+            raw?.replace(":443", "")?.replace(":80", "")?.trimEnd('/') ?: "https://ma.bhavin.lat"
+        }
+        val videoAuthToken = remember(sessionState) {
+            when (val s = sessionState) {
+                is SessionState.Connected -> s.connectionData.token
+                is SessionState.Reconnecting -> s.connectionData.token
+                else -> null
+            }
+        }
 
         val playerAction1 =
             { data: PlayerData, action: PlayerAction ->
@@ -627,6 +646,8 @@ fun PlayersPager(
                                 waveformToggleAvailable = waveformSupported && currentTrack != null,
                                 queueDjMenu = player.queueId?.let { queueDjState?.menuFor(it) },
                                 onQueueDjSelected = queueDjViewModel::select,
+                                videoServerBaseUrl = videoServerBaseUrl,
+                                videoAuthToken = videoAuthToken,
                                 showToast = { toastState.showToast(it) },
                             )
                         }
@@ -751,6 +772,8 @@ private fun ExpandedPlayerPage(
     // The left edge of the pager in the window. See [pageSplitOrNull].
     pagerStart: Dp = 0.dp,
     leftPageOverride: (@Composable (Modifier) -> Unit)? = null,
+    videoServerBaseUrl: String? = null,
+    videoAuthToken: String? = null,
     showToast: (DisplayString) -> Unit,
 ) {
     // The queue sits beside the player whenever the window is wide (see
@@ -981,6 +1004,8 @@ private fun ExpandedPlayerPage(
                                 waveform = waveform,
                                 navigateToItem = navigateAndClose,
                                 onChooseArtist = onChooseArtist,
+                                videoServerBaseUrl = videoServerBaseUrl,
+                                videoAuthToken = videoAuthToken,
                             )
                         }
                     }
