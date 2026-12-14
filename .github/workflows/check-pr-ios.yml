@@ -5,10 +5,7 @@ name: Check PR (iOS)
 # no archive, no upload.
 
 on:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - 'androidApp/**'
+  workflow_dispatch:
   pull_request:
     # ready_for_review is added so that flipping an auto-opened draft bump PR
     # to "Ready for review" triggers this check (default types don't include it).

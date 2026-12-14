@@ -15,10 +15,18 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
+      - name: Select latest Xcode 16.4+
+        run: |
+          ls -d /Applications/Xcode*.app
+          LATEST=$(ls -d /Applications/Xcode_16.4*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -n 1)
+          echo "Using Xcode: $LATEST"
+          sudo xcode-select -s "$LATEST/Contents/Developer"
+          xcodebuild -version
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
