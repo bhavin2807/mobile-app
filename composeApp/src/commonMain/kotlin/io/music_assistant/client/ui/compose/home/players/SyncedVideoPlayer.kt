@@ -19,3 +19,26 @@ expect fun SyncedVideoBox(
     authToken: String?,
     onClose: () -> Unit,
 )
+
+@Composable
+expect fun AudiophileStatusBadge(
+    modifier: Modifier,
+    onClick: () -> Unit,
+)
+
+@Composable
+expect fun NowPlayingExploreSheet(
+    visible: Boolean,
+    initialTab: String,
+    title: String,
+    artist: String,
+    album: String,
+    uri: String,
+    durationSec: Int,
+    elapsedSec: Double,
+    queueId: String,
+    serverBaseUrl: String,
+    authToken: String?,
+    onSeekTo: (Long) -> Unit,
+    onDismiss: () -> Unit,
+)

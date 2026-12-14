@@ -367,6 +367,7 @@ fun FullPlayerItem(
     val onPrimaryContainer = MaterialTheme.colorScheme.onPrimaryContainer
     val controlTint = colors.controlTint
     var videoMode by remember(item.player.id) { mutableStateOf(false) }
+    var exploreSheetTab by remember(item.player.id) { mutableStateOf<String?>(null) }
 
     // Live position from PlayerPositionTracker — single source of truth shared
     // with notification, Android Auto, and synced YouTube video.
@@ -379,6 +380,7 @@ fun FullPlayerItem(
     LaunchedEffect(poweredOff, currentMedia == null) {
         if (poweredOff || currentMedia == null) {
             videoMode = false
+            exploreSheetTab = null
         }
     }
 
@@ -449,22 +451,51 @@ fun FullPlayerItem(
                     tint = onPrimaryContainer,
                 )
 
+                if (isSyncedVideoSupported && !poweredOff) {
+                    AudiophileStatusBadge(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp),
+                        onClick = { exploreSheetTab = "audiophile" },
+                    )
+                }
+
                 if (isSyncedVideoSupported && currentMedia != null && !poweredOff && !currentMedia.title.isNullOrBlank()) {
-                    Box(
+                    Row(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(10.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color.Black.copy(alpha = 0.72f))
-                            .clickable { videoMode = true }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "▶ Video",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.Black.copy(alpha = 0.74f))
+                                .clickable { exploreSheetTab = "lyrics" }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "✦ Lyrics · Info",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF1ED760),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.Black.copy(alpha = 0.74f))
+                                .clickable { videoMode = true }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "▶ Video",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                            )
+                        }
                     }
                 }
             }
@@ -978,6 +1009,24 @@ fun FullPlayerItem(
                 Spacer(Modifier.size(favoriteSlot))
             }
         }
+    }
+
+    if (isSyncedVideoSupported && exploreSheetTab != null && !poweredOff) {
+        NowPlayingExploreSheet(
+            visible = true,
+            initialTab = exploreSheetTab ?: "lyrics",
+            title = currentMedia?.title.orEmpty(),
+            artist = currentMedia?.artist.orEmpty(),
+            album = currentMedia?.album.orEmpty(),
+            uri = currentMedia?.uri.orEmpty(),
+            durationSec = (currentMedia?.duration ?: 0.0).toInt(),
+            elapsedSec = displayPosition.toDouble(),
+            queueId = item.queueOrPlayerId,
+            serverBaseUrl = videoServerBaseUrl ?: "https://ma.bhavin.lat",
+            authToken = videoAuthToken,
+            onSeekTo = { sec -> playerAction(item, PlayerAction.SeekTo(sec)) },
+            onDismiss = { exploreSheetTab = null },
+        )
     }
 }
 

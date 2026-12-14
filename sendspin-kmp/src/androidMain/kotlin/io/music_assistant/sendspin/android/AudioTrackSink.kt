@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioMixerAttributes
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Build
@@ -68,6 +70,13 @@ public class AudioTrackSink(
         .build()
     private val abandonFocus = Runnable { audioManager.abandonAudioFocusRequest(focusRequest) }
 
+    init {
+        val prefs = this.context.getSharedPreferences("ma_audiophile_prefs", Context.MODE_PRIVATE)
+        if (prefs.contains("bit_perfect_enabled")) {
+            BitPerfectAudioStatus.setBitPerfectEnabled(prefs.getBoolean("bit_perfect_enabled", true))
+        }
+    }
+
     override fun open(format: SinkFormat): SinkHandle {
         require(format.isPcm) { "AudioTrackSink plays PCM only, got ${format.codec}" }
         val channelMask = when (format.channels) {
@@ -85,15 +94,55 @@ public class AudioTrackSink(
         val minBuffer = AudioTrack.getMinBufferSize(format.sampleRate, channelMask, encoding)
         check(minBuffer > 0) { "audio configuration not supported by the device ($minBuffer)" }
 
+        val audioFormat = AudioFormat.Builder()
+            .setSampleRate(format.sampleRate)
+            .setChannelMask(channelMask)
+            .setEncoding(encoding)
+            .build()
+
+        // Android 14+ (API 34+): request hardware bit-perfect mixer bypass on connected USB DACs.
+        var bitPerfectDevice: AudioDeviceInfo? = null
+        var bitPerfectActive = false
+        var bitPerfectNote = "Android AudioTrack (${format.bitDepth}-bit / ${format.sampleRate / 1000.0} kHz)"
+        val bpEnabled = BitPerfectAudioStatus.state.value.bitPerfectEnabled
+        if (bpEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val usbDevices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { dev ->
+                dev.type == AudioDeviceInfo.TYPE_USB_DEVICE || dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            for (usb in usbDevices) {
+                val supported = runCatching { audioManager.getSupportedMixerAttributes(usb) }.getOrDefault(emptyList())
+                val match = supported.firstOrNull { attrs ->
+                    attrs.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
+                        attrs.format.sampleRate == format.sampleRate &&
+                        attrs.format.encoding == encoding &&
+                        attrs.format.channelMask == channelMask
+                }
+                if (match != null) {
+                    val ok = runCatching {
+                        audioManager.setPreferredMixerAttributes(MEDIA_ATTRIBUTES, usb, match)
+                    }.getOrDefault(false)
+                    if (ok) {
+                        bitPerfectDevice = usb
+                        bitPerfectActive = true
+                        bitPerfectNote = "Hardware Bit-Perfect active on ${usb.productName} (AudioFlinger bypassed)"
+                        logger.i { "Bit-Perfect USB DAC engaged: ${usb.productName} @ ${format.sampleRate}Hz ${format.bitDepth}bit" }
+                        break
+                    }
+                }
+            }
+            if (!bitPerfectActive && usbDevices.isNotEmpty()) {
+                val usbName = usbDevices.first().productName?.toString().orEmpty().ifBlank { "USB DAC" }
+                bitPerfectNote = "USB DAC ($usbName) did not expose bit-perfect for ${format.sampleRate}Hz/${format.bitDepth}bit — using native PCM"
+            } else if (!bitPerfectActive) {
+                bitPerfectNote = "Hi-Res PCM active (plug in a USB-C DAC on Android 14+ for hardware Bit-Perfect)"
+            }
+        } else if (!bpEnabled) {
+            bitPerfectNote = "Bit-Perfect USB DAC disabled by user — using Android AudioMixer"
+        }
+
         val track = AudioTrack.Builder()
             .setAudioAttributes(MEDIA_ATTRIBUTES)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(format.sampleRate)
-                    .setChannelMask(channelMask)
-                    .setEncoding(encoding)
-                    .build(),
-            )
+            .setAudioFormat(audioFormat)
             // 4x minimum absorbs scheduling jitter while keeping the steady-state fill low.
             .setBufferSizeInBytes(minBuffer * BUFFER_MULTIPLIER)
             .setTransferMode(AudioTrack.MODE_STREAM)
@@ -104,21 +153,53 @@ public class AudioTrackSink(
             .build()
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
+            if (bitPerfectDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, bitPerfectDevice) }
+            }
             error("AudioTrack failed to initialize")
+        }
+        if (bitPerfectDevice != null) {
+            runCatching { track.setPreferredDevice(bitPerfectDevice) }
+            runCatching { track.setVolume(1f) }
         }
         // The default start threshold is the whole buffer: hundreds of ms of pure latency.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { track.setStartThresholdInFrames(1) }
         }
         track.play()
+        val initialDev = bitPerfectDevice ?: track.routedDevice
+        BitPerfectAudioStatus.update { cur ->
+            cur.copy(
+                isBitPerfectActive = bitPerfectActive,
+                deviceName = initialDev?.productName?.toString().orEmpty().ifBlank { "Android Output" },
+                deviceType = audioDeviceTypeLabel(initialDev?.type),
+                sampleRateHz = format.sampleRate,
+                bitDepth = format.bitDepth,
+                channels = format.channels,
+                statusNote = bitPerfectNote,
+            )
+        }
         logger.i {
             "AudioTrack opened: ${format.sampleRate}Hz ${format.channels}ch ${format.bitDepth}bit, " +
-                "buffer ${minBuffer * BUFFER_MULTIPLIER}, performanceMode=${track.performanceMode}"
+                "buffer ${minBuffer * BUFFER_MULTIPLIER}, bitPerfect=$bitPerfectActive, performanceMode=${track.performanceMode}"
         }
-        return Handle(track, format)
+        return Handle(track, format, bitPerfectDevice, bitPerfectActive)
     }
 
-    private inner class Handle(private val track: AudioTrack, private val format: SinkFormat) : SinkHandle {
+    private fun audioDeviceTypeLabel(type: Int?): String = when (type) {
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB DAC"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker"
+        else -> "Audio Out"
+    }
+
+    private inner class Handle(
+        private val track: AudioTrack,
+        private val format: SinkFormat,
+        private val bitPerfectDevice: AudioDeviceInfo?,
+        private val bitPerfectActive: Boolean,
+    ) : SinkHandle {
         private val sinkEvents = MutableSharedFlow<SinkEvent>(extraBufferCapacity = 8)
 
         /** The head position wraps at 32 bits. */
@@ -179,6 +260,13 @@ public class AudioTrackSink(
         private val routingListener = AudioRouting.OnRoutingChangedListener { router ->
             val device = router.routedDevice
             logger.i { "AudioTrack routed to ${device?.productName} type=${device?.type} id=${device?.id}" }
+            BitPerfectAudioStatus.update { cur ->
+                cur.copy(
+                    isBitPerfectActive = bitPerfectActive && device?.id == bitPerfectDevice?.id,
+                    deviceName = device?.productName?.toString().orEmpty().ifBlank { cur.deviceName },
+                    deviceType = audioDeviceTypeLabel(device?.type),
+                )
+            }
             sinkEvents.tryEmit(SinkEvent.RouteChanged)
         }
 
@@ -248,6 +336,9 @@ public class AudioTrackSink(
                 track.stop()
             }
             track.release()
+            if (bitPerfectDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, bitPerfectDevice) }
+            }
             mainHandler.post { releaseFocus(this@Handle) }
             logger.i { "AudioTrack closed (${format.sampleRate}Hz)" }
         }

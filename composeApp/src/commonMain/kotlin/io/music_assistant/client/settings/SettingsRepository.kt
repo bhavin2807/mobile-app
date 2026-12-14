@@ -524,11 +524,11 @@ class SettingsRepository(
             bufferSeconds = settings.getInt("sendspin_buffer_seconds", BUFFER_SECONDS_DEFAULT)
                 .coerceIn(BUFFER_SECONDS_MIN, BUFFER_SECONDS_MAX),
             codecPreference = storedCodecOrPinnedDefault(),
-            bitDepth = settings.getInt("sendspin_bit_depth", BIT_DEPTH_DEFAULT)
+            bitDepth = settings.getInt("sendspin_bit_depth", BIT_DEPTH_HI_RES)
                 .takeIf { it == BIT_DEPTH_HI_RES } ?: BIT_DEPTH_DEFAULT,
             sampleRates = settings.getStringOrNull("sendspin_sample_rates")
                 ?.let { name -> SampleRateRange.entries.firstOrNull { it.name == name } }
-                ?: SampleRateRange.STANDARD,
+                ?: SampleRateRange.HIGH,
             connectionOverride = SendspinConnectionSettings(
                 // Migration logic: if user has custom host or non-default port, they're using custom connection
                 enabled = settings.getBooleanOrNull("sendspin_use_custom_connection") ?: run {

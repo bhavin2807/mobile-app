@@ -21,3 +21,30 @@ actual fun SyncedVideoBox(
 ) {
     // Synced YouTube video overlay is Android-only.
 }
+
+@Composable
+actual fun AudiophileStatusBadge(
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    // Hardware USB DAC Bit-Perfect badge is Android-only.
+}
+
+@Composable
+actual fun NowPlayingExploreSheet(
+    visible: Boolean,
+    initialTab: String,
+    title: String,
+    artist: String,
+    album: String,
+    uri: String,
+    durationSec: Int,
+    elapsedSec: Double,
+    queueId: String,
+    serverBaseUrl: String,
+    authToken: String?,
+    onSeekTo: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    // Rich Spotify/Wavio Now Playing explore sheet is Android-only.
+}
