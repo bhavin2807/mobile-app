@@ -153,13 +153,15 @@ public class AudioTrackSink(
             .build()
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
-            if (bitPerfectDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, bitPerfectDevice) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                bitPerfectDevice?.let { dev ->
+                    runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, dev) }
+                }
             }
             error("AudioTrack failed to initialize")
         }
-        if (bitPerfectDevice != null) {
-            runCatching { track.setPreferredDevice(bitPerfectDevice) }
+        bitPerfectDevice?.let { dev ->
+            runCatching { track.setPreferredDevice(dev) }
             runCatching { track.setVolume(1f) }
         }
         // The default start threshold is the whole buffer: hundreds of ms of pure latency.
@@ -336,8 +338,10 @@ public class AudioTrackSink(
                 track.stop()
             }
             track.release()
-            if (bitPerfectDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, bitPerfectDevice) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                bitPerfectDevice?.let { dev ->
+                    runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRIBUTES, dev) }
+                }
             }
             mainHandler.post { releaseFocus(this@Handle) }
             logger.i { "AudioTrack closed (${format.sampleRate}Hz)" }
