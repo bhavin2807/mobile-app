@@ -183,6 +183,7 @@ abstract class GenerateLocalesConfig : DefaultTask() {
 // languages are the Lokalise-synced `values-*` directories, so the list is derived from
 // them; a hand-written copy drifts on the next translation pull without any build error.
 val generateLocalesConfig = tasks.register<GenerateLocalesConfig>("generateLocalesConfig") {
+    mustRunAfter(":composeApp:generateMdiResources")
     resourcesDir.set(rootProject.layout.projectDirectory.dir("composeApp/src/commonMain/composeResources"))
     baseLanguage.set("en")
     outputDir.set(layout.buildDirectory.dir("generated/res/localesConfig"))
