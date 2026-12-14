@@ -101,7 +101,6 @@ import platform.CoreGraphics.CGRectZero
 import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
 import platform.UIKit.UIColor
-import platform.WebKit.WKAudiovisualMediaTypesNone
 import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
 import kotlin.math.round
@@ -1004,7 +1003,8 @@ actual fun FullscreenVideoHost() {
                     val cfg = WKWebViewConfiguration().apply {
                         allowsInlineMediaPlayback = true
                         allowsPictureInPictureMediaPlayback = true
-                        mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypesNone
+                        // WKAudiovisualMediaTypeNone = 0uL (allows autoplay without user gesture)
+                        mediaTypesRequiringUserActionForPlayback = 0uL
                     }
                     val wv = WKWebView(frame = CGRectZero.readValue(), configuration = cfg).apply {
                         opaque = true
