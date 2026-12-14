@@ -517,7 +517,10 @@ fun MainNavigationRoot(
                                         providerViewModel = providerViewModel,
                                         queueDjViewModel = queueDjViewModel,
                                         expanded = expanded,
-                                        onClose = { playerExpanded = false },
+                                        onClose = {
+                                            SyncedVideoSession.close()
+                                            playerExpanded = false
+                                        },
                                         contentPadding = contentPadding,
                                         toastState = toastState,
                                         navigateToItem = { item ->
@@ -538,7 +541,8 @@ fun MainNavigationRoot(
                     },
                 ) { floatingBarContentPadding ->
                     BackHandler(playerExpanded) {
-                        playerExpanded = !playerExpanded
+                        SyncedVideoSession.close()
+                        playerExpanded = false
                     }
 
                     val entryProvider = mainNavEntryProvider(

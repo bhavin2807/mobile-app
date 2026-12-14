@@ -16,12 +16,18 @@ object SyncedVideoSession {
     private val _activePlayerId = MutableStateFlow<String?>(null)
     val activePlayerId: StateFlow<String?> = _activePlayerId.asStateFlow()
 
+    /** Platform hook invoked synchronously on [close] to stop & tear down video immediately. */
+    var onCloseImmediate: (() -> Unit)? = null
+
     fun open(playerId: String) {
         _activePlayerId.value = playerId
     }
 
     fun close() {
-        _activePlayerId.value = null
+        if (_activePlayerId.value != null) {
+            _activePlayerId.value = null
+        }
+        onCloseImmediate?.invoke()
     }
 }
 

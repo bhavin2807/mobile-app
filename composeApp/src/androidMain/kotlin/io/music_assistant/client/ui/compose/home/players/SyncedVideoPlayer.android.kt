@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,21 +71,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import io.music_assistant.client.data.PlayerPositionTracker
@@ -106,6 +115,7 @@ import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.round
+import kotlin.math.roundToInt
 
 actual val isSyncedVideoSupported: Boolean = true
 
@@ -193,13 +203,31 @@ private interface VideoEngineActions {
     fun closeVideo()
 }
 
+private data class InlineBoundsEntry(
+    val token: Long,
+    val rect: Rect,
+)
+
 private object ActiveVideoBus {
     val data = MutableStateFlow<ActiveVideoData?>(null)
     val uiState = MutableStateFlow(VideoEngineUiState())
+    val inlineBounds = MutableStateFlow<InlineBoundsEntry?>(null)
 
     @SuppressLint("StaticFieldLeak")
     var webView: WebView? = null
     var actions: VideoEngineActions? = null
+
+    fun setInlineBounds(token: Long, rect: Rect) {
+        if (rect.width > 1f && rect.height > 1f) {
+            inlineBounds.value = InlineBoundsEntry(token, rect)
+        }
+    }
+
+    fun clearInlineBounds(token: Long) {
+        if (inlineBounds.value?.token == token) {
+            inlineBounds.value = null
+        }
+    }
 }
 
 private class SyncTelemetryBridge(
@@ -639,6 +667,9 @@ private fun buildYouTubeEmbedHtml(
         <script>
           var ytPlayer = null;
           var ytReady = false;
+          var destroyed = false;
+          var inBackground = false;
+          var pllTimer = null;
           var currentVid = '$safeId';
 
           // Monotonic audio master clock anchor
@@ -699,7 +730,7 @@ private fun buildYouTubeEmbedHtml(
           }
 
           function pllTick() {
-            if (!ytReady || !ytPlayer) return;
+            if (destroyed || inBackground || !ytReady || !ytPlayer) return;
             try {
               var nowMs = performance.now();
               var target = getExpectedTarget(nowMs);
@@ -814,7 +845,37 @@ private fun buildYouTubeEmbedHtml(
             } catch (e) {}
           }
 
+          window.__maSetBg = function(bg) {
+            inBackground = !!bg;
+            if (!ytReady || !ytPlayer || destroyed) return;
+            try {
+              if (inBackground) {
+                setYtRate(1.0);
+                ytPlayer.pauseVideo();
+              } else {
+                pllTick();
+              }
+            } catch (e) {}
+          };
+
+          window.__maDestroy = function() {
+            destroyed = true;
+            if (pllTimer !== null) {
+              clearInterval(pllTimer);
+              pllTimer = null;
+            }
+            try {
+              if (ytPlayer) {
+                ytPlayer.pauseVideo();
+                ytPlayer.stopVideo();
+                ytPlayer.destroy();
+                ytPlayer = null;
+              }
+            } catch (e) {}
+          };
+
           window.__maAnchor = function(target, playing, force, muted) {
+            if (destroyed) return;
             var nowMs = performance.now();
             anchorTarget = Math.max(0, target);
             anchorPerfMs = nowMs;
@@ -885,10 +946,15 @@ private fun buildYouTubeEmbedHtml(
                   var t = getExpectedTarget(nowMs);
                   if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
                   hardSeekTo(t, nowMs);
-                  if (anchorPlaying) ytPlayer.playVideo();
-                  setInterval(pllTick, 50);
+                  if (anchorPlaying && !inBackground && !destroyed) ytPlayer.playVideo();
+                  if (pllTimer !== null) clearInterval(pllTimer);
+                  pllTimer = setInterval(pllTick, 50);
                 },
                 onStateChange: function(ev) {
+                  if (destroyed || inBackground) {
+                    if (ev.data === 1) { try { ytPlayer.pauseVideo(); } catch(e) {} }
+                    return;
+                  }
                   if (ev.data === 1) {
                     if (anchorMuted) { try { ytPlayer.mute(); } catch(e) {} }
                     pllTick();
@@ -929,6 +995,8 @@ private fun detachSharedWebView(container: FrameLayout) {
 
 private fun destroySharedWebView() {
     ActiveVideoBus.webView?.let { wv ->
+        runCatching { wv.evaluateJavascript("window.__maDestroy && window.__maDestroy();", null) }
+        runCatching { wv.onPause() }
         (wv.parent as? ViewGroup)?.removeView(wv)
         runCatching { wv.removeJavascriptInterface("__maBridge") }
         wv.stopLoading()
@@ -938,34 +1006,13 @@ private fun destroySharedWebView() {
     ActiveVideoBus.webView = null
 }
 
-@Composable
-private fun SharedWebViewHostBox(
-    webViewGen: Int,
-    modifier: Modifier = Modifier,
-) {
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            FrameLayout(ctx).apply {
-                setBackgroundColor(AndroidColor.BLACK)
-                attachSharedWebView(this)
-            }
-        },
-        update = { frame ->
-            // Read webViewGen so Compose triggers update the instant WebView is created.
-            if (webViewGen >= 0) {
-                attachSharedWebView(frame)
-            }
-        },
-        onRelease = { frame ->
-            detachSharedWebView(frame)
-        },
-    )
-}
+private var nextBoxToken = 1L
 
 /**
- * Inline slot inside [FullPlayerItem]. Publishes live track metadata to [ActiveVideoBus]
- * and attaches the shared zero-reload [WebView] when not in fullscreen landscape mode.
+ * Inline slot inside [FullPlayerItem]. Publishes live track metadata + root-relative video bounds
+ * to [ActiveVideoBus]. The single persistent [WebView] lives inside [FullscreenVideoHost] and is
+ * positioned cleanly over this box when inline (or expanded to fillMaxSize when landscape/fullscreen),
+ * so rotating or exiting fullscreen NEVER detaches or reloads the YouTube player.
  */
 @Composable
 actual fun SyncedVideoBox(
@@ -987,25 +1034,34 @@ actual fun SyncedVideoBox(
     onClose: () -> Unit,
 ) {
     val uiState by ActiveVideoBus.uiState.collectAsStateWithLifecycle()
+    val boxToken = remember { nextBoxToken++ }
 
     SideEffect {
-        ActiveVideoBus.data.value = ActiveVideoData(
-            playerId = playerId,
-            positionKey = positionKey,
-            title = title,
-            artist = artist,
-            album = album,
-            uri = uri,
-            durationSec = durationSec,
-            isPlaying = isPlaying,
-            elapsedSec = elapsedSec,
-            serverBaseUrl = serverBaseUrl,
-            authToken = authToken,
-            onPlayPause = onPlayPause,
-            onNext = onNext,
-            onPrevious = onPrevious,
-            onClose = onClose,
-        )
+        if (SyncedVideoSession.activePlayerId.value == playerId) {
+            ActiveVideoBus.data.value = ActiveVideoData(
+                playerId = playerId,
+                positionKey = positionKey,
+                title = title,
+                artist = artist,
+                album = album,
+                uri = uri,
+                durationSec = durationSec,
+                isPlaying = isPlaying,
+                elapsedSec = elapsedSec,
+                serverBaseUrl = serverBaseUrl,
+                authToken = authToken,
+                onPlayPause = onPlayPause,
+                onNext = onNext,
+                onPrevious = onPrevious,
+                onClose = onClose,
+            )
+        }
+    }
+
+    DisposableEffect(boxToken) {
+        onDispose {
+            ActiveVideoBus.clearInlineBounds(boxToken)
+        }
     }
 
     val activeVideo = uiState.videos.getOrNull(uiState.videoIndex)
@@ -1018,7 +1074,12 @@ actual fun SyncedVideoBox(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
+                .weight(1f)
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        ActiveVideoBus.setInlineBounds(boxToken, coords.boundsInRoot())
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
             when {
@@ -1031,10 +1092,8 @@ actual fun SyncedVideoBox(
                 }
 
                 activeVideo != null -> {
-                    SharedWebViewHostBox(
-                        webViewGen = uiState.webViewGen,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    // Single persistent WebView in FullscreenVideoHost renders right over these bounds.
+                    Spacer(Modifier.fillMaxSize())
                 }
 
                 uiState.loading -> {
@@ -1092,31 +1151,44 @@ actual fun SyncedVideoBox(
 
 /**
  * Root-level video engine & edge-to-edge fullscreen landscape overlay mounted in [App].
- * Lives ABOVE [AdaptiveNavigationBarLayout], so rotating a phone between Portrait (narrow)
- * and Landscape (wide) NEVER destroys the WebView, NEVER reloads YouTube, and keeps AV sync
- * locked below 0.2s straight through rotation.
+ * Lives ABOVE [AdaptiveNavigationBarLayout] and owns ONE persistent [AndroidView]/[WebView]
+ * that never detaches across Portrait <-> Landscape transitions (only resizes/repositions),
+ * guaranteeing zero reload, zero video restart on exit, and < 0.2s PLL AV sync.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 actual fun FullscreenVideoHost() {
     val activePlayerId by SyncedVideoSession.activePlayerId.collectAsStateWithLifecycle()
     val activeData by ActiveVideoBus.data.collectAsStateWithLifecycle()
+    val inlineBoundsEntry by ActiveVideoBus.inlineBounds.collectAsStateWithLifecycle()
 
-    if (activePlayerId == null) {
-        LaunchedEffect(Unit) {
+    // Register synchronous teardown so closing mini player / collapsing / Back stops WebView immediately
+    DisposableEffect(Unit) {
+        SyncedVideoSession.onCloseImmediate = {
             VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
             destroySharedWebView()
             ActiveVideoBus.data.value = null
+            ActiveVideoBus.inlineBounds.value = null
             ActiveVideoBus.actions = null
             ActiveVideoBus.uiState.value = VideoEngineUiState()
         }
+        onDispose {
+            SyncedVideoSession.onCloseImmediate = null
+            VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
+            destroySharedWebView()
+        }
+    }
+
+    if (activePlayerId == null) {
         return
     }
 
     val data = activeData ?: return
     val context = LocalContext.current
     val view = LocalView.current
+    val density = LocalDensity.current
     val configuration = LocalConfiguration.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val positionTracker = remember {
         runCatching { GlobalContext.getOrNull()?.getOrNull<PlayerPositionTracker>() }.getOrNull()
@@ -1181,6 +1253,31 @@ actual fun FullscreenVideoHost() {
         portraitHold = false
         manualFullscreen = true
         controlsHidden = false
+    }
+
+    // Pause WebView cleanly when app is backgrounded/exited so video never plays in background
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            val wv = ActiveVideoBus.webView ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    wv.evaluateJavascript("window.__maSetBg && window.__maSetBg(true);", null)
+                    wv.onPause()
+                }
+
+                Lifecycle.Event.ON_START -> {
+                    if (SyncedVideoSession.activePlayerId.value != null) {
+                        wv.onResume()
+                        wv.evaluateJavascript("window.__maSetBg && window.__maSetBg(false);", null)
+                        pushAnchorJs(force = false)
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Bind orientation mode cleanly for MainActivity
@@ -1418,27 +1515,60 @@ actual fun FullscreenVideoHost() {
         exitFullscreenInternal()
     }
 
-    if (isFullscreen) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-        ) {
-            if (activeVideo != null) {
-                SharedWebViewHostBox(
-                    webViewGen = webViewGen,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (loading) {
-                        CircularProgressIndicator(color = SpotifyGreen)
-                    } else {
-                        Text(text = "No YouTube video found", color = Color.White, fontSize = 14.sp)
+    // Single persistent WebView container: NEVER detaches/reparents between inline and fullscreen,
+    // only updates its Compose offset/size! This completely eliminates YouTube iframe reload/restart.
+    val inlineRect = inlineBoundsEntry?.rect
+    val webViewModifier = when {
+        isFullscreen -> Modifier.fillMaxSize()
+        inlineRect != null -> Modifier
+            .offset { IntOffset(inlineRect.left.roundToInt(), inlineRect.top.roundToInt()) }
+            .size(
+                width = with(density) { inlineRect.width.toDp() },
+                height = with(density) { inlineRect.height.toDp() },
+            )
+            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+
+        else -> Modifier.size(0.dp)
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (isFullscreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            )
+        }
+
+        if (activeVideo != null) {
+            AndroidView(
+                modifier = webViewModifier,
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        setBackgroundColor(AndroidColor.BLACK)
+                        attachSharedWebView(this)
                     }
+                },
+                update = { frame ->
+                    if (webViewGen >= 0) {
+                        attachSharedWebView(frame)
+                    }
+                },
+                onRelease = { frame ->
+                    detachSharedWebView(frame)
+                },
+            )
+        } else if (isFullscreen) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (loading) {
+                    CircularProgressIndicator(color = SpotifyGreen)
+                } else {
+                    Text(text = "No YouTube video found", color = Color.White, fontSize = 14.sp)
                 }
             }
+        }
 
+        if (isFullscreen) {
             if (controlsHidden) {
                 Row(
                     modifier = Modifier
@@ -1550,24 +1680,6 @@ private fun VideoSyncControlBar(
         SyncPill(if (uiState.videoMuted) "FLAC" else "YT Audio", active = uiState.videoMuted) {
             actions?.toggleMute()
         }
-        SyncPill("−5s") { actions?.nudge(-5.0) }
-        SyncPill("−1s") { actions?.nudge(-1.0) }
-        SyncPill("−.1s") { actions?.nudge(-0.1) }
-        Text(
-            text = formatOffsetLabel(uiState.videoOffset),
-            color = SpotifyBrightGreen,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Clip,
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .clickable { actions?.resetOffset() }
-                .padding(horizontal = 3.dp, vertical = 2.dp),
-        )
-        SyncPill("+.1s") { actions?.nudge(0.1) }
-        SyncPill("+1s") { actions?.nudge(1.0) }
-        SyncPill("+5s") { actions?.nudge(5.0) }
         SyncPill("⟳") { actions?.forceResync() }
         if (uiState.videos.size > 1) {
             SyncPill("Alt ${uiState.videoIndex + 1}/${uiState.videos.size}") {
