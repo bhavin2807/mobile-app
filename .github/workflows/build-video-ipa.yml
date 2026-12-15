@@ -93,13 +93,14 @@ jobs:
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
+          OUT_IPA="$PWD/build/MA-Video-iOS-unsigned.ipa"
           APP_PATH=$(find "$PWD/build/iosApp.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
-          echo "Packaging: $APP_PATH"
+          echo "Packaging: $APP_PATH -> $OUT_IPA"
           test -d "$APP_PATH"
           mkdir -p "$PWD/build/ipa/Payload"
           cp -R "$APP_PATH" "$PWD/build/ipa/Payload/"
-          (cd "$PWD/build/ipa" && zip -r -y "$PWD/build/MA-Video-iOS-unsigned.ipa" Payload)
-          ls -lh "$PWD/build/MA-Video-iOS-unsigned.ipa"
+          (cd "$PWD/build/ipa" && zip -r -y "$OUT_IPA" Payload)
+          ls -lh "$OUT_IPA"
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
