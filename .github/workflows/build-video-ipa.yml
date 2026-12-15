@@ -15,13 +15,16 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-26
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 90
 
     steps:
       - name: Select latest Xcode 16.4+
         run: |
           ls -d /Applications/Xcode*.app
+          LATEST=$(ls -d /Applications/Xcode_16.4*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -n 1)
+          echo "Using Xcode: $LATEST"
+          sudo xcode-select -s "$LATEST/Contents/Developer"
           xcodebuild -version
 
       - name: Checkout repository
@@ -63,15 +66,21 @@ jobs:
           rm /tmp/WebRTC.xcframework.zip
           test -d iosApp/Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework
 
-      - name: Set display name to MA Video
+      - name: Tune JVM heap for 14GB runner & set MA Video display name
         run: |
           chmod +x ./gradlew
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName MA Video" iosApp/iosApp/Info.plist
+          # Keep Gradle + Kotlin daemon heaps compact so LLVM clang-21 has plenty of RAM without swap thrashing
+          sed -i '' 's/-Xmx8g/-Xmx3g/g' gradle.properties
+          echo "org.gradle.workers.max=2" >> gradle.properties
+          cat gradle.properties
+
+      - name: Pre-compile Kotlin/Native Release framework (iosArm64)
+        run: |
+          set -euo pipefail
+          ./gradlew :composeApp:linkReleaseFrameworkIosArm64 --no-daemon --max-workers=2 --console=plain
 
       - name: Archive unsigned iOS arm64 app
-        env:
-          ORG_GRADLE_PROJECT_kotlin_daemon_jvmargs: "-Xmx4g"
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dkotlin.daemon.jvmargs=-Xmx4g"
         run: |
           set -euo pipefail
           xcodebuild \
