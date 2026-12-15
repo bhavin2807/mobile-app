@@ -70,8 +70,10 @@ jobs:
         run: |
           chmod +x ./gradlew
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName MA Video" iosApp/iosApp/Info.plist
-          # Keep Gradle + Kotlin daemon heaps compact so LLVM clang-21 has plenty of RAM without swap thrashing
-          sed -i '' 's/-Xmx8g/-Xmx3g/g' gradle.properties
+          # Sweet spot for 14GB Intel runner: 2g Gradle + 6g Konan/Kotlin leaves 6g free for clang-21
+          sed -i '' 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8/' gradle.properties
+          sed -i '' 's/^kotlin.daemon.jvmargs=.*/kotlin.daemon.jvmargs=-Xmx6g/' gradle.properties
+          echo "kotlin.native.jvmArgs=-Xmx6g" >> gradle.properties
           echo "org.gradle.workers.max=2" >> gradle.properties
           cat gradle.properties
 
