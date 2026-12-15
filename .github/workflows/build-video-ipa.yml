@@ -15,8 +15,8 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
-    timeout-minutes: 90
+    runs-on: macos-15
+    timeout-minutes: 60
 
     steps:
       - name: Select latest Xcode 16.4+
@@ -66,21 +66,10 @@ jobs:
           rm /tmp/WebRTC.xcframework.zip
           test -d iosApp/Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework
 
-      - name: Tune JVM heap for 14GB runner & set MA Video display name
+      - name: Set MA Video display name
         run: |
           chmod +x ./gradlew
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName MA Video" iosApp/iosApp/Info.plist
-          # Sweet spot for 14GB Intel runner: 2g Gradle + 6g Konan/Kotlin leaves 6g free for clang-21
-          sed -i '' 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8/' gradle.properties
-          sed -i '' 's/^kotlin.daemon.jvmargs=.*/kotlin.daemon.jvmargs=-Xmx6g/' gradle.properties
-          echo "kotlin.native.jvmArgs=-Xmx6g" >> gradle.properties
-          echo "org.gradle.workers.max=2" >> gradle.properties
-          cat gradle.properties
-
-      - name: Pre-compile Kotlin/Native Release framework (iosArm64)
-        run: |
-          set -euo pipefail
-          ./gradlew :composeApp:linkReleaseFrameworkIosArm64 --no-daemon --max-workers=2 --console=plain
 
       - name: Archive unsigned iOS arm64 app
         run: |
