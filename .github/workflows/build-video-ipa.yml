@@ -15,8 +15,8 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 90
 
     steps:
       - name: Select latest Xcode 16.4+
@@ -66,10 +66,15 @@ jobs:
           rm /tmp/WebRTC.xcframework.zip
           test -d iosApp/Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework
 
-      - name: Set MA Video display name
+      - name: Set MA Video display name & single-JVM 6g heap for 14GB runner
         run: |
           chmod +x ./gradlew
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName MA Video" iosApp/iosApp/Info.plist
+          sed -i '' 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8/' gradle.properties
+          sed -i '' 's/^kotlin.daemon.jvmargs=.*/kotlin.daemon.jvmargs=-Xmx4g/' gradle.properties
+          echo "org.gradle.daemon=false" >> gradle.properties
+          echo "org.gradle.workers.max=2" >> gradle.properties
+          cat gradle.properties
 
       - name: Archive unsigned iOS arm64 app
         run: |
