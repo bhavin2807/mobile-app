@@ -13,9 +13,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.OrientationEventListener
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -62,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -99,8 +103,11 @@ import coil3.compose.AsyncImage
 import io.music_assistant.client.data.PlayerPositionTracker
 import io.music_assistant.client.imageloader.rememberArtworkRequest
 import io.music_assistant.client.nav.BackHandler
+import io.music_assistant.client.settings.SettingsRepository
 import io.music_assistant.sendspin.android.BitPerfectAudioStatus
 import io.music_assistant.sendspin.android.BitPerfectSnapshot
+import io.music_assistant.sendspin.api.AudioCodec
+import io.music_assistant.sendspin.api.SampleRateRange
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -142,6 +149,7 @@ object VideoOrientationController {
 private const val PREFS_NAME = "ma_video_offsets"
 private const val AUDIOPHILE_PREFS = "ma_audiophile_prefs"
 private const val KEY_BIT_PERFECT = "bit_perfect_enabled"
+private const val KEY_PREFER_32BIT = "prefer_32bit_output"
 private const val COMPACT_PHONE_MAX_SW_DP = 600
 
 private val SpotifyGreen = Color(0xFF1DB954)
@@ -188,6 +196,7 @@ private data class VideoEngineUiState(
     val pllRate: Double = 1.0,
     val ytState: Int = -1,
     val isFullscreen: Boolean = false,
+    val zoomScale: Float = 1f,
     val webViewGen: Int = 0,
 )
 
@@ -198,6 +207,7 @@ private interface VideoEngineActions {
     fun forceResync()
     fun nextVideo()
     fun retry()
+    fun toggleZoomFill()
     fun enterFullscreen()
     fun exitFullscreen()
     fun closeVideo()
@@ -686,10 +696,11 @@ private fun buildYouTubeEmbedHtml(
           var seekCalibPending = false;
           var highDriftSinceMs = 0;
 
-          // Smooth YouTube currentTime tracker (eliminates ~250ms infoDelivery staircase noise)
+          // Smooth YouTube currentTime tracker + stall/freeze watchdog
           var lastRawYtTime = -1;
           var lastRawWallMs = 0;
           var lastTelemetryMs = 0;
+          var lastUnfreezeMs = 0;
 
           function getExpectedTarget(nowMs) {
             if (!anchorPlaying) return Math.max(0, anchorTarget);
@@ -733,14 +744,37 @@ private fun buildYouTubeEmbedHtml(
             if (destroyed || inBackground || !ytReady || !ytPlayer) return;
             try {
               var nowMs = performance.now();
-              var target = getExpectedTarget(nowMs);
               var st = ytPlayer.getPlayerState();
 
-              if (anchorMuted) {
-                if (!ytPlayer.isMuted || !ytPlayer.isMuted()) ytPlayer.mute();
-              } else {
+              // YT Audio mode (unmuted): YouTube owns Android AudioFocus, which legitimately pauses MA.
+              // Do NOT pause YouTube when MA is paused — let YouTube play freely at 1.0x!
+              if (!anchorMuted) {
+                setYtRate(1.0);
                 if (ytPlayer.isMuted && ytPlayer.isMuted()) ytPlayer.unMute();
+                if (st === 1) {
+                  var ytRaw = ytPlayer.getCurrentTime();
+                  if (typeof ytRaw === 'number' && !isNaN(ytRaw)) {
+                    if (ytRaw !== lastRawYtTime) {
+                      lastRawYtTime = ytRaw;
+                      lastRawWallMs = nowMs;
+                    } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 1000 && (nowMs - lastUnfreezeMs) > 2500) {
+                      // Unfreeze stalled Android WebView MediaCodec surface after orientation change
+                      lastUnfreezeMs = nowMs;
+                      ytPlayer.seekTo(ytRaw + 0.05, true);
+                      ytPlayer.playVideo();
+                    }
+                  }
+                }
+                if ((nowMs - lastTelemetryMs) >= 250) {
+                  lastTelemetryMs = nowMs;
+                  if (window.__maBridge) window.__maBridge.onTelemetry(0, 1.0, st);
+                }
+                return;
               }
+
+              // FLAC mode (muted YouTube video locked < 0.2s to MA master audio clock)
+              var target = getExpectedTarget(nowMs);
+              if (!ytPlayer.isMuted || !ytPlayer.isMuted()) ytPlayer.mute();
 
               if (!anchorPlaying) {
                 setYtRate(1.0);
@@ -756,7 +790,7 @@ private fun buildYouTubeEmbedHtml(
                 return;
               }
 
-              // Playing mode
+              // Playing mode (FLAC master)
               if (st !== 1 && st !== 3) {
                 ytPlayer.playVideo();
               }
@@ -770,13 +804,19 @@ private fun buildYouTubeEmbedHtml(
                 return;
               }
 
-              // Smooth currentTime measurement
+              // Smooth currentTime measurement + orientation freeze watchdog
               var raw = ytPlayer.getCurrentTime();
               if (typeof raw !== 'number' || isNaN(raw)) return;
               var freshSample = (raw !== lastRawYtTime);
               if (freshSample) {
                 lastRawYtTime = raw;
                 lastRawWallMs = nowMs;
+              } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 950 && (nowMs - lastUnfreezeMs) > 2200) {
+                // Self-heal frozen video frame (e.g. after landscape rotation surface resize)
+                lastUnfreezeMs = nowMs;
+                hardSeekTo(target, nowMs);
+                ytPlayer.playVideo();
+                return;
               }
               var dt = Math.min(0.32, Math.max(0, (nowMs - lastRawWallMs) / 1000.0));
               var smoothCur = raw + dt * curRate;
@@ -795,14 +835,12 @@ private fun buildYouTubeEmbedHtml(
               // Stage 1: Large jump -> compensated hard seek
               if (absErr > 0.85 && sinceSeek > 1100) {
                 hardSeekTo(target, nowMs);
-              } else if (anchorMuted) {
+              } else {
                 // Stage 2: Zero-rebuffer PLL playback-rate micro-servo (locks < 0.055s!)
                 if (curRate > 1.0 && err <= 0.025) {
-                  // Immediate exit from catch-up right on target (50ms precision!)
                   setYtRate(1.0);
                   highDriftSinceMs = 0;
                 } else if (curRate < 1.0 && err >= -0.025) {
-                  // Immediate exit from slow-down right on target
                   setYtRate(1.0);
                   highDriftSinceMs = 0;
                 } else if (freshSample && sinceSeek > 280) {
@@ -828,12 +866,6 @@ private fun buildYouTubeEmbedHtml(
                     highDriftSinceMs = 0;
                   }
                 }
-              } else {
-                // Unmuted YT Audio mode: never pitch-shift; only hard-seek on > 0.40s drift
-                setYtRate(1.0);
-                if (absErr > 0.40 && sinceSeek > 1800) {
-                  hardSeekTo(target, nowMs);
-                }
               }
 
               if ((nowMs - lastTelemetryMs) >= 200) {
@@ -844,6 +876,22 @@ private fun buildYouTubeEmbedHtml(
               }
             } catch (e) {}
           }
+
+          window.__maOnResize = function() {
+            if (destroyed || !ytReady || !ytPlayer) return;
+            try {
+              if (typeof ytPlayer.setSize === 'function') {
+                ytPlayer.setSize(window.innerWidth, window.innerHeight);
+              }
+              var st = ytPlayer.getPlayerState();
+              if ((anchorPlaying || !anchorMuted) && st !== 1 && st !== 3) {
+                ytPlayer.playVideo();
+              } else if (st === 1) {
+                // Reset watchdog baseline cleanly after resize
+                lastRawWallMs = performance.now();
+              }
+            } catch (e) {}
+          };
 
           window.__maSetBg = function(bg) {
             inBackground = !!bg;
@@ -877,14 +925,25 @@ private fun buildYouTubeEmbedHtml(
           window.__maAnchor = function(target, playing, force, muted) {
             if (destroyed) return;
             var nowMs = performance.now();
+            var prevMuted = anchorMuted;
             anchorTarget = Math.max(0, target);
             anchorPerfMs = nowMs;
             anchorPlaying = !!playing;
             anchorMuted = !!muted;
             if (!ytReady || !ytPlayer) return;
             try {
-              if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
-              if (force) {
+              if (!anchorMuted) {
+                // Switched into YT Audio mode (or already in YT Audio): unmute & play freely!
+                setYtRate(1.0);
+                ytPlayer.unMute();
+                if (prevMuted || force) {
+                  if (force) hardSeekTo(anchorTarget, nowMs);
+                  ytPlayer.playVideo();
+                }
+                return;
+              }
+              ytPlayer.mute();
+              if (force || !prevMuted) {
                 var cur = ytPlayer.getCurrentTime() || 0;
                 if (Math.abs(anchorTarget - cur) > 0.35 || !anchorPlaying) {
                   hardSeekTo(anchorTarget, nowMs);
@@ -983,6 +1042,74 @@ private fun attachSharedWebView(container: FrameLayout) {
             ),
         )
         wv.requestLayout()
+    }
+}
+
+/**
+ * Wraps the live YouTube [WebView] with native 2-finger pinch-to-zoom (1.0x -> 2.2x)
+ * using hardware GPU scaling so users can zoom past the camera notch/punch-hole in
+ * landscape fullscreen while single-finger taps pass cleanly to YouTube controls.
+ */
+private class PinchZoomFrameLayout(
+    context: Context,
+    private val onZoomChanged: (Float) -> Unit,
+) : FrameLayout(context) {
+    var zoomEnabled: Boolean = false
+    var currentZoom: Float = 1f
+        private set
+    private var pinching = false
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                if (!zoomEnabled) return false
+                pinching = true
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (!zoomEnabled) return false
+                val next = (currentZoom * detector.scaleFactor).coerceIn(1f, 2.2f)
+                applyZoom(next, notify = true)
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                pinching = false
+                if (currentZoom < 1.07f) {
+                    applyZoom(1f, notify = true)
+                }
+            }
+        },
+    )
+
+    fun setZoomExternal(scale: Float) {
+        applyZoom(scale.coerceIn(1f, 2.2f), notify = false)
+    }
+
+    private fun applyZoom(scale: Float, notify: Boolean) {
+        currentZoom = scale
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            child.scaleX = scale
+            child.scaleY = scale
+        }
+        if (notify) onZoomChanged(scale)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (zoomEnabled) {
+            scaleDetector.onTouchEvent(ev)
+            if (ev.pointerCount >= 2 || pinching) {
+                // Cancel in-flight single-finger tap on WebView so pinch never scrubs/pauses video
+                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 }
 
@@ -1202,8 +1329,35 @@ actual fun FullscreenVideoHost() {
     var portraitHold by remember { mutableStateOf(false) }
     var wasPhysicallyLandscape by remember { mutableStateOf(false) }
     var controlsHidden by remember { mutableStateOf(false) }
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var zoomHudNonce by remember { mutableIntStateOf(0) }
+    var showZoomHud by remember { mutableStateOf(false) }
+    var wasMaPlayingBeforeYtAudio by remember { mutableStateOf(false) }
+    var lastValidInlineRect by remember { mutableStateOf<Rect?>(null) }
 
     val isFullscreen = manualFullscreen || (isCompactPhone && isDeviceLandscape && !portraitHold)
+
+    LaunchedEffect(inlineBoundsEntry) {
+        val r = inlineBoundsEntry?.rect
+        if (r != null && r.width > 10f && r.height > 10f) {
+            lastValidInlineRect = r
+        }
+    }
+
+    LaunchedEffect(isFullscreen) {
+        if (!isFullscreen) {
+            zoomScale = 1f
+            showZoomHud = false
+        }
+    }
+
+    LaunchedEffect(zoomHudNonce) {
+        if (zoomHudNonce > 0) {
+            showZoomHud = true
+            delay(1600L)
+            showZoomHud = false
+        }
+    }
 
     var videos by remember(data.trackKey) { mutableStateOf<List<VideoCandidate>>(emptyList()) }
     var loading by remember(data.trackKey) { mutableStateOf(true) }
@@ -1319,10 +1473,19 @@ actual fun FullscreenVideoHost() {
         }
     }
 
-    // Immersive system bar hide/restore when fullscreen
+    // Immersive system bar hide/restore + notch cutout bypass when fullscreen
     DisposableEffect(isFullscreen) {
         val window = context.findActivity()?.window
         if (isFullscreen && window != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    } else {
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+            }
             val controller = WindowCompat.getInsetsController(window, view)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1336,6 +1499,16 @@ actual fun FullscreenVideoHost() {
         }
     }
 
+    // Wake Chromium surface & trigger YouTube iframe resize after orientation / fullscreen flip
+    LaunchedEffect(isFullscreen, configuration.orientation, webViewGen) {
+        val wv = ActiveVideoBus.webView ?: return@LaunchedEffect
+        wv.onResume()
+        wv.requestLayout()
+        wv.invalidate()
+        delay(140L)
+        wv.evaluateJavascript("window.__maOnResize && window.__maOnResize();", null)
+    }
+
     val currentUiState = VideoEngineUiState(
         loading = loading,
         videos = videos,
@@ -1346,6 +1519,7 @@ actual fun FullscreenVideoHost() {
         pllRate = pllRate,
         ytState = ytState,
         isFullscreen = isFullscreen,
+        zoomScale = zoomScale,
         webViewGen = webViewGen,
     )
 
@@ -1353,9 +1527,21 @@ actual fun FullscreenVideoHost() {
     SideEffect {
         ActiveVideoBus.actions = object : VideoEngineActions {
             override fun toggleMute() {
-                val next = !videoMuted
-                videoMuted = next
-                pushAnchorJs(force = false, overrideMuted = next)
+                val nextMuted = !videoMuted
+                if (!nextMuted) {
+                    // Switching FLAC -> YT Audio: remember if MA was playing so we can resume later
+                    wasMaPlayingBeforeYtAudio = data.isPlaying
+                    videoMuted = false
+                    pushAnchorJs(force = false, overrideMuted = false)
+                } else {
+                    // Switching YT Audio -> FLAC: mute YT and resume MA if AudioFocus paused it
+                    videoMuted = true
+                    pushAnchorJs(force = true, overrideMuted = true)
+                    if (wasMaPlayingBeforeYtAudio && !data.isPlaying) {
+                        data.onPlayPause()
+                    }
+                    wasMaPlayingBeforeYtAudio = false
+                }
             }
 
             override fun nudge(delta: Double) {
@@ -1363,7 +1549,6 @@ actual fun FullscreenVideoHost() {
                 val next = round((videoOffset + delta) * 100.0) / 100.0
                 videoOffset = next
                 saveVideoOffset(context, vid, next)
-                // Small fine nudges (<= 0.5s) glide smoothly via PLL with ZERO rebuffer!
                 pushAnchorJs(force = abs(delta) >= 0.8, overrideOffset = next)
             }
 
@@ -1388,11 +1573,17 @@ actual fun FullscreenVideoHost() {
                 retryNonce++
             }
 
+            override fun toggleZoomFill() {
+                zoomScale = if (zoomScale > 1.08f) 1f else 1.35f
+                zoomHudNonce++
+            }
+
             override fun enterFullscreen() = enterFullscreenInternal()
             override fun exitFullscreen() = exitFullscreenInternal()
             override fun closeVideo() {
                 manualFullscreen = false
                 portraitHold = false
+                zoomScale = 1f
                 VideoOrientationController.mode.value = VideoOrientationMode.NORMAL
                 SyncedVideoSession.close()
                 data.onClose()
@@ -1515,9 +1706,9 @@ actual fun FullscreenVideoHost() {
         exitFullscreenInternal()
     }
 
-    // Single persistent WebView container: NEVER detaches/reparents between inline and fullscreen,
-    // only updates its Compose offset/size! This completely eliminates YouTube iframe reload/restart.
-    val inlineRect = inlineBoundsEntry?.rect
+    // Single persistent WebView container: NEVER detaches/reparents and NEVER collapses to 0x0px
+    // during orientation transitions (which freezes Chromium's hardware MediaCodec decoder).
+    val inlineRect = inlineBoundsEntry?.rect ?: lastValidInlineRect
     val webViewModifier = when {
         isFullscreen -> Modifier.fillMaxSize()
         inlineRect != null -> Modifier
@@ -1526,9 +1717,8 @@ actual fun FullscreenVideoHost() {
                 width = with(density) { inlineRect.width.toDp() },
                 height = with(density) { inlineRect.height.toDp() },
             )
-            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
 
-        else -> Modifier.size(0.dp)
+        else -> Modifier.size(1.dp)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -1544,14 +1734,25 @@ actual fun FullscreenVideoHost() {
             AndroidView(
                 modifier = webViewModifier,
                 factory = { ctx ->
-                    FrameLayout(ctx).apply {
+                    PinchZoomFrameLayout(ctx) { newScale ->
+                        zoomScale = newScale
+                        zoomHudNonce++
+                    }.apply {
                         setBackgroundColor(AndroidColor.BLACK)
+                        clipChildren = true
+                        zoomEnabled = isFullscreen
                         attachSharedWebView(this)
+                        setZoomExternal(if (isFullscreen) zoomScale else 1f)
                     }
                 },
                 update = { frame ->
+                    frame.zoomEnabled = isFullscreen
                     if (webViewGen >= 0) {
                         attachSharedWebView(frame)
+                    }
+                    val targetZoom = if (isFullscreen) zoomScale else 1f
+                    if (abs(frame.currentZoom - targetZoom) > 0.005f) {
+                        frame.setZoomExternal(targetZoom)
                     }
                 },
                 onRelease = { frame ->
@@ -1565,6 +1766,30 @@ actual fun FullscreenVideoHost() {
                 } else {
                     Text(text = "No YouTube video found", color = Color.White, fontSize = 14.sp)
                 }
+            }
+        }
+
+        if (isFullscreen && showZoomHud) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.76f))
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                val zoomTxt = if (zoomScale > 1.05f) {
+                    "Zoomed to fill • ${String.format(Locale.US, "%.2f", zoomScale)}×"
+                } else {
+                    "Original • 1.0×"
+                }
+                Text(
+                    text = zoomTxt,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
 
@@ -1687,6 +1912,10 @@ private fun VideoSyncControlBar(
             }
         }
         if (isFullscreen) {
+            val isZoomed = uiState.zoomScale > 1.08f
+            SyncPill(if (isZoomed) "🔍 Fit" else "🔍 Fill", active = isZoomed) {
+                actions?.toggleZoomFill()
+            }
             onHideControls?.let { hide ->
                 SyncPill("▾ Hide") { hide() }
             }
@@ -1711,6 +1940,9 @@ actual fun AudiophileStatusBadge(
         if (prefs.contains(KEY_BIT_PERFECT)) {
             BitPerfectAudioStatus.setBitPerfectEnabled(prefs.getBoolean(KEY_BIT_PERFECT, true))
         }
+        if (prefs.contains(KEY_PREFER_32BIT)) {
+            BitPerfectAudioStatus.setPrefer32BitOutput(prefs.getBoolean(KEY_PREFER_32BIT, true))
+        }
     }
 
     val isHiRes = snap.bitDepth >= 24 || snap.sampleRateHz > 48_000
@@ -1719,7 +1951,7 @@ actual fun AudiophileStatusBadge(
         snap.isBitPerfectActive -> "✦ BIT-PERFECT · ${snap.bitDepth}b/$rateStr"
         snap.sampleRateHz > 0 && isHiRes -> "✦ HI-RES · ${snap.bitDepth}b/$rateStr"
         snap.sampleRateHz > 0 -> "FLAC · ${snap.bitDepth}b/$rateStr"
-        else -> "✦ DAC · Hi-Res"
+        else -> "✦ DAC · 32b/192k"
     }
     val accent = when {
         snap.isBitPerfectActive -> AudiophileGold
@@ -1960,6 +2192,44 @@ actual fun NowPlayingExploreSheet(
                                 "Bit-Perfect USB DAC enabled (applies on next track or pause/play)"
                             } else {
                                 "Bit-Perfect USB DAC disabled — using Android mixer"
+                            }
+                        },
+                        onToggle32Bit = { enabled ->
+                            context.getSharedPreferences(AUDIOPHILE_PREFS, Context.MODE_PRIVATE)
+                                .edit()
+                                .putBoolean(KEY_PREFER_32BIT, enabled)
+                                .apply()
+                            BitPerfectAudioStatus.setPrefer32BitOutput(enabled)
+                            feedbackBanner = if (enabled) {
+                                "32-bit / 192 kHz Bit-Exact PCM output enabled"
+                            } else {
+                                "Using native 16/24-bit PCM container"
+                            }
+                        },
+                        onSelectCodec = { codec ->
+                            val repo = runCatching { GlobalContext.getOrNull()?.getOrNull<SettingsRepository>() }.getOrNull()
+                            if (repo != null) {
+                                val cur = repo.sendspinPlayerSettings.value
+                                repo.setSendspinPlayerSettings(
+                                    cur.copy(
+                                        codecPreference = codec,
+                                        bitDepth = if (codec == AudioCodec.OPUS) {
+                                            SettingsRepository.BIT_DEPTH_DEFAULT
+                                        } else {
+                                            SettingsRepository.BIT_DEPTH_ULTRA
+                                        },
+                                        sampleRates = if (codec == AudioCodec.OPUS) {
+                                            SampleRateRange.STANDARD
+                                        } else {
+                                            SampleRateRange.HIGH
+                                        },
+                                    ),
+                                )
+                                feedbackBanner = when (codec) {
+                                    AudioCodec.PCM -> "Switched to 32-bit / 192 kHz Uncompressed PCM"
+                                    AudioCodec.FLAC -> "Switched to Lossless FLAC (24→32-bit / 192 kHz)"
+                                    AudioCodec.OPUS -> "Switched to Low-Bandwidth Opus"
+                                }
                             }
                         },
                     )
@@ -2214,9 +2484,15 @@ private fun AudiophileTabContent(
     serverFormatLabel: String,
     serverIsHiRes: Boolean,
     onToggleBitPerfect: (Boolean) -> Unit,
+    onToggle32Bit: (Boolean) -> Unit,
+    onSelectCodec: (AudioCodec) -> Unit,
 ) {
     val isAndroid14Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
     val bannerColor = if (snapshot.isBitPerfectActive) AudiophileGold else SpotifyBrightGreen
+    val settingsRepo = remember {
+        runCatching { GlobalContext.getOrNull()?.getOrNull<SettingsRepository>() }.getOrNull()
+    }
+    val sendspinSettings = settingsRepo?.sendspinPlayerSettings?.collectAsStateWithLifecycle()?.value
 
     Column(
         modifier = Modifier
@@ -2244,7 +2520,7 @@ private fun AudiophileTabContent(
                 text = if (snapshot.isBitPerfectActive) {
                     "✦ HARDWARE BIT-PERFECT ACTIVE"
                 } else {
-                    "✦ AUDIOPHILE HI-RES ENGINE"
+                    "✦ 32-BIT / 192 kHz HI-RES ENGINE"
                 },
                 color = bannerColor,
                 fontSize = 12.sp,
@@ -2257,7 +2533,7 @@ private fun AudiophileTabContent(
                 } else if (serverFormatLabel.isNotBlank()) {
                     "Source: $serverFormatLabel${if (serverIsHiRes) " (Hi-Res)" else ""}"
                 } else {
-                    "Ready for 24-bit / up to 192 kHz Lossless PCM"
+                    "Ready for 32-bit / 192 kHz Bit-Perfect PCM"
                 },
                 color = Color.White,
                 fontSize = 18.sp,
@@ -2271,6 +2547,7 @@ private fun AudiophileTabContent(
             )
         }
 
+        // Toggle 1: Hardware USB DAC Bit-Perfect
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2289,9 +2566,9 @@ private fun AudiophileTabContent(
                 )
                 Text(
                     text = if (isAndroid14Plus) {
-                        "Uses Android 14+ MIXER_BEHAVIOR_BIT_PERFECT to bypass AudioFlinger resampling on supported USB-C DACs."
+                        "Uses Android 14+ MIXER_BEHAVIOR_BIT_PERFECT (32-bit / 24-bit / 16-bit up to 192 kHz) to bypass AudioFlinger on USB-C DACs."
                     } else {
-                        "Android ${Build.VERSION.RELEASE} detected — Android 14+ is required for hardware mixer bypass; 24-bit Hi-Res PCM is still active."
+                        "Android ${Build.VERSION.RELEASE} detected — Android 14+ is required for USB mixer bypass; 32-bit / 192 kHz Hi-Res PCM is still active."
                     },
                     color = Color(0xFFA0A0A8),
                     fontSize = 12.sp,
@@ -2306,6 +2583,90 @@ private fun AudiophileTabContent(
                     checkedTrackColor = AudiophileGold,
                 ),
             )
+        }
+
+        // Toggle 2: 32-bit / 192 kHz Bit-Exact Container Output
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(CardBg)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "Hi-Res 32-bit / 192 kHz Output",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Outputs bit-exact S32_LE (32-bit integer PCM, zero rounding/dither) up to 192 kHz — unlocks hardware bit-perfect on ESS/AKM/Cirrus 32-bit USB DACs.",
+                    color = Color(0xFFA0A0A8),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            Switch(
+                checked = snapshot.prefer32BitOutput,
+                onCheckedChange = onToggle32Bit,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.Black,
+                    checkedTrackColor = SpotifyBrightGreen,
+                ),
+            )
+        }
+
+        // 1-Tap Audiophile Stream Codec Selector
+        if (sendspinSettings != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "SENDSPIN STREAM FORMAT (UP TO 192 kHz)",
+                    color = Color(0xFF8E8E96),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val options = listOf(
+                        AudioCodec.PCM to "PCM 32b/192k",
+                        AudioCodec.FLAC to "FLAC Lossless",
+                        AudioCodec.OPUS to "Opus Low-BW",
+                    )
+                    for ((codec, label) in options) {
+                        val active = sendspinSettings.codecPreference == codec
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) AudiophileGold else PillBg)
+                                .clickable { onSelectCodec(codec) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Color.Black else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         Column(
@@ -2330,7 +2691,12 @@ private fun AudiophileTabContent(
             SignalRow(
                 "Local DAC Stream",
                 if (snapshot.sampleRateHz > 0) {
-                    "${snapshot.bitDepth}-bit • ${snapshot.sampleRateHz} Hz • ${snapshot.channels}ch"
+                    val src = if (snapshot.sourceBitDepth > 0 && snapshot.sourceBitDepth != snapshot.bitDepth) {
+                        "${snapshot.sourceBitDepth}→${snapshot.bitDepth}-bit"
+                    } else {
+                        "${snapshot.bitDepth}-bit"
+                    }
+                    "$src • ${snapshot.sampleRateHz} Hz • ${snapshot.channels}ch"
                 } else {
                     "Idle (select This Phone player)"
                 },
@@ -2340,7 +2706,7 @@ private fun AudiophileTabContent(
                 SignalRow("Server Source", serverFormatLabel)
             }
             HorizontalDivider(color = Color(0xFF2A2A2E))
-            SignalRow("Sendspin Defaults", "24-bit PCM • 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz")
+            SignalRow("Hi-Res Engine", "32-bit PCM • 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz")
             HorizontalDivider(color = Color(0xFF2A2A2E))
             SignalRow("Android API", "API ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})")
         }

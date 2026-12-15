@@ -75,6 +75,9 @@ public class AudioTrackSink(
         if (prefs.contains("bit_perfect_enabled")) {
             BitPerfectAudioStatus.setBitPerfectEnabled(prefs.getBoolean("bit_perfect_enabled", true))
         }
+        if (prefs.contains("prefer_32bit_output")) {
+            BitPerfectAudioStatus.setPrefer32BitOutput(prefs.getBoolean("prefer_32bit_output", true))
+        }
     }
 
     override fun open(format: SinkFormat): SinkHandle {
@@ -84,38 +87,52 @@ public class AudioTrackSink(
             2 -> AudioFormat.CHANNEL_OUT_STEREO
             else -> throw IllegalArgumentException("unsupported channel count ${format.channels}")
         }
-        val encoding = when {
+        val nativeEncoding = when {
             format.bitDepth == 16 -> AudioFormat.ENCODING_PCM_16BIT
             format.bitDepth == 24 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_24BIT_PACKED
+            format.bitDepth == 32 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_32BIT
             else -> throw IllegalArgumentException(
                 "unsupported bit depth ${format.bitDepth} on API ${Build.VERSION.SDK_INT}",
             )
         }
-        val minBuffer = AudioTrack.getMinBufferSize(format.sampleRate, channelMask, encoding)
-        check(minBuffer > 0) { "audio configuration not supported by the device ($minBuffer)" }
 
-        val audioFormat = AudioFormat.Builder()
-            .setSampleRate(format.sampleRate)
-            .setChannelMask(channelMask)
-            .setEncoding(encoding)
-            .build()
+        val snap = BitPerfectAudioStatus.state.value
+        val bpEnabled = snap.bitPerfectEnabled
+        val prefer32Bit = snap.prefer32BitOutput && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+        // Candidate output encodings (in preference order):
+        // - Many 32-bit USB-C DACs (ESS/AKM/Cirrus) ONLY expose ENCODING_PCM_32BIT (S32_LE)
+        //   as their hardware bit-perfect USB descriptor. Bit-exact zero-padding 16/24 -> 32-bit
+        //   preserves every bit with zero rounding/dither and unlocks 32-bit / 192 kHz bit-perfect!
+        val candidateEncodings = buildList {
+            if (prefer32Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(AudioFormat.ENCODING_PCM_32BIT)
+            }
+            if (nativeEncoding !in this) add(nativeEncoding)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && AudioFormat.ENCODING_PCM_32BIT !in this) {
+                add(AudioFormat.ENCODING_PCM_32BIT)
+            }
+        }
 
         // Android 14+ (API 34+): request hardware bit-perfect mixer bypass on connected USB DACs.
         var bitPerfectDevice: AudioDeviceInfo? = null
         var bitPerfectActive = false
-        var bitPerfectNote = "Android AudioTrack (${format.bitDepth}-bit / ${format.sampleRate / 1000.0} kHz)"
-        val bpEnabled = BitPerfectAudioStatus.state.value.bitPerfectEnabled
+        var chosenEncoding = nativeEncoding
+        var bitPerfectNote = "Hi-Res PCM (${format.bitDepth}-bit / ${format.sampleRate / 1000.0} kHz)"
+
         if (bpEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val usbDevices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { dev ->
                 dev.type == AudioDeviceInfo.TYPE_USB_DEVICE || dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
             }
             for (usb in usbDevices) {
                 val supported = runCatching { audioManager.getSupportedMixerAttributes(usb) }.getOrDefault(emptyList())
-                val match = supported.firstOrNull { attrs ->
-                    attrs.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
-                        attrs.format.sampleRate == format.sampleRate &&
-                        attrs.format.encoding == encoding &&
-                        attrs.format.channelMask == channelMask
+                val match = candidateEncodings.firstNotNullOfOrNull { enc ->
+                    supported.firstOrNull { attrs ->
+                        attrs.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
+                            attrs.format.sampleRate == format.sampleRate &&
+                            attrs.format.encoding == enc &&
+                            attrs.format.channelMask == channelMask
+                    }
                 }
                 if (match != null) {
                     val ok = runCatching {
@@ -124,21 +141,51 @@ public class AudioTrackSink(
                     if (ok) {
                         bitPerfectDevice = usb
                         bitPerfectActive = true
-                        bitPerfectNote = "Hardware Bit-Perfect active on ${usb.productName} (AudioFlinger bypassed)"
-                        logger.i { "Bit-Perfect USB DAC engaged: ${usb.productName} @ ${format.sampleRate}Hz ${format.bitDepth}bit" }
+                        chosenEncoding = match.format.encoding
+                        val outBits = encodingBitDepth(chosenEncoding)
+                        bitPerfectNote = "Hardware Bit-Perfect active on ${usb.productName} (${outBits}-bit/${format.sampleRate / 1000.0} kHz, AudioFlinger bypassed)"
+                        logger.i { "Bit-Perfect USB DAC engaged: ${usb.productName} @ ${format.sampleRate}Hz src=${format.bitDepth}b out=${outBits}b" }
                         break
                     }
                 }
             }
-            if (!bitPerfectActive && usbDevices.isNotEmpty()) {
-                val usbName = usbDevices.first().productName?.toString().orEmpty().ifBlank { "USB DAC" }
-                bitPerfectNote = "USB DAC ($usbName) did not expose bit-perfect for ${format.sampleRate}Hz/${format.bitDepth}bit — using native PCM"
-            } else if (!bitPerfectActive) {
-                bitPerfectNote = "Hi-Res PCM active (plug in a USB-C DAC on Android 14+ for hardware Bit-Perfect)"
+            if (!bitPerfectActive) {
+                if (prefer32Bit && AudioTrack.getMinBufferSize(format.sampleRate, channelMask, AudioFormat.ENCODING_PCM_32BIT) > 0) {
+                    chosenEncoding = AudioFormat.ENCODING_PCM_32BIT
+                }
+                val outBits = encodingBitDepth(chosenEncoding)
+                if (usbDevices.isNotEmpty()) {
+                    val usbName = usbDevices.first().productName?.toString().orEmpty().ifBlank { "USB DAC" }
+                    bitPerfectNote = "USB DAC ($usbName): ${outBits}-bit/${format.sampleRate / 1000.0} kHz Hi-Res PCM (DAC did not advertise bit-perfect at this rate)"
+                } else {
+                    bitPerfectNote = "Hi-Res ${outBits}-bit/${format.sampleRate / 1000.0} kHz PCM active (plug in a USB-C DAC on Android 14+ for hardware Bit-Perfect)"
+                }
             }
-        } else if (!bpEnabled) {
-            bitPerfectNote = "Bit-Perfect USB DAC disabled by user — using Android AudioMixer"
+        } else {
+            if (prefer32Bit && AudioTrack.getMinBufferSize(format.sampleRate, channelMask, AudioFormat.ENCODING_PCM_32BIT) > 0) {
+                chosenEncoding = AudioFormat.ENCODING_PCM_32BIT
+            }
+            val outBits = encodingBitDepth(chosenEncoding)
+            bitPerfectNote = if (!bpEnabled) {
+                "Bit-Perfect USB DAC disabled — playing ${outBits}-bit/${format.sampleRate / 1000.0} kHz via Android AudioMixer"
+            } else {
+                "Hi-Res ${outBits}-bit/${format.sampleRate / 1000.0} kHz PCM active (Android 14+ required for hardware USB DAC bypass)"
+            }
         }
+
+        var minBuffer = AudioTrack.getMinBufferSize(format.sampleRate, channelMask, chosenEncoding)
+        if (minBuffer <= 0 && chosenEncoding != nativeEncoding) {
+            chosenEncoding = nativeEncoding
+            minBuffer = AudioTrack.getMinBufferSize(format.sampleRate, channelMask, chosenEncoding)
+        }
+        check(minBuffer > 0) { "audio configuration not supported by the device ($minBuffer)" }
+
+        val outputBitDepth = encodingBitDepth(chosenEncoding)
+        val audioFormat = AudioFormat.Builder()
+            .setSampleRate(format.sampleRate)
+            .setChannelMask(channelMask)
+            .setEncoding(chosenEncoding)
+            .build()
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(MEDIA_ATTRIBUTES)
@@ -176,16 +223,23 @@ public class AudioTrackSink(
                 deviceName = initialDev?.productName?.toString().orEmpty().ifBlank { "Android Output" },
                 deviceType = audioDeviceTypeLabel(initialDev?.type),
                 sampleRateHz = format.sampleRate,
-                bitDepth = format.bitDepth,
+                sourceBitDepth = format.bitDepth,
+                bitDepth = outputBitDepth,
                 channels = format.channels,
                 statusNote = bitPerfectNote,
             )
         }
         logger.i {
-            "AudioTrack opened: ${format.sampleRate}Hz ${format.channels}ch ${format.bitDepth}bit, " +
+            "AudioTrack opened: ${format.sampleRate}Hz ${format.channels}ch src=${format.bitDepth}bit out=${outputBitDepth}bit, " +
                 "buffer ${minBuffer * BUFFER_MULTIPLIER}, bitPerfect=$bitPerfectActive, performanceMode=${track.performanceMode}"
         }
-        return Handle(track, format, bitPerfectDevice, bitPerfectActive)
+        return Handle(track, format, outputBitDepth, bitPerfectDevice, bitPerfectActive)
+    }
+
+    private fun encodingBitDepth(encoding: Int): Int = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && encoding == AudioFormat.ENCODING_PCM_32BIT -> 32
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+        else -> 16
     }
 
     private fun audioDeviceTypeLabel(type: Int?): String = when (type) {
@@ -199,9 +253,11 @@ public class AudioTrackSink(
     private inner class Handle(
         private val track: AudioTrack,
         private val format: SinkFormat,
+        private val outputBitDepth: Int,
         private val bitPerfectDevice: AudioDeviceInfo?,
         private val bitPerfectActive: Boolean,
     ) : SinkHandle {
+        private var convertScratch = ByteArray(0)
         private val sinkEvents = MutableSharedFlow<SinkEvent>(extraBufferCapacity = 8)
 
         /** The head position wraps at 32 bits. */
@@ -289,8 +345,47 @@ public class AudioTrackSink(
         }
 
         override fun write(pcm: ByteArray, offset: Int, length: Int): Int {
+            val (buf, off, len, scaleNum, scaleDen) = when {
+                outputBitDepth == 32 && format.bitDepth == 24 -> {
+                    val sampleCount = length / 3
+                    val outLen = sampleCount * 4
+                    if (convertScratch.size < outLen) convertScratch = ByteArray(outLen)
+                    var srcIdx = offset
+                    var dstIdx = 0
+                    repeat(sampleCount) {
+                        // Bit-exact left-aligned S24_3LE -> S32_LE (zero padding in LSB, zero rounding)
+                        convertScratch[dstIdx] = 0
+                        convertScratch[dstIdx + 1] = pcm[srcIdx]
+                        convertScratch[dstIdx + 2] = pcm[srcIdx + 1]
+                        convertScratch[dstIdx + 3] = pcm[srcIdx + 2]
+                        srcIdx += 3
+                        dstIdx += 4
+                    }
+                    WriteSlice(convertScratch, 0, outLen, 3, 4)
+                }
+
+                outputBitDepth == 32 && format.bitDepth == 16 -> {
+                    val sampleCount = length / 2
+                    val outLen = sampleCount * 4
+                    if (convertScratch.size < outLen) convertScratch = ByteArray(outLen)
+                    var srcIdx = offset
+                    var dstIdx = 0
+                    repeat(sampleCount) {
+                        // Bit-exact left-aligned S16_LE -> S32_LE
+                        convertScratch[dstIdx] = 0
+                        convertScratch[dstIdx + 1] = 0
+                        convertScratch[dstIdx + 2] = pcm[srcIdx]
+                        convertScratch[dstIdx + 3] = pcm[srcIdx + 1]
+                        srcIdx += 2
+                        dstIdx += 4
+                    }
+                    WriteSlice(convertScratch, 0, outLen, 2, 4)
+                }
+
+                else -> WriteSlice(pcm, offset, length, 1, 1)
+            }
             val written = try {
-                track.write(pcm, offset, length)
+                track.write(buf, off, len)
             } catch (e: IllegalStateException) {
                 logger.w(e) { "AudioTrack write on a released track" }
                 return -1
@@ -303,7 +398,8 @@ public class AudioTrackSink(
 
                 // A stopped or paused track accepts nothing; the contract has no zero.
                 written == 0 -> -1
-                else -> written
+                scaleNum == scaleDen -> written
+                else -> (written / scaleDen) * scaleNum
             }
         }
 
@@ -362,6 +458,14 @@ public class AudioTrackSink(
         current = null
         mainHandler.postDelayed(abandonFocus, FOCUS_RELEASE_GRACE_MS)
     }
+
+    private data class WriteSlice(
+        val buf: ByteArray,
+        val off: Int,
+        val len: Int,
+        val srcUnit: Int,
+        val dstUnit: Int,
+    )
 
     private companion object {
         const val BUFFER_MULTIPLIER = 4

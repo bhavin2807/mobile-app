@@ -13,7 +13,7 @@ public data class AudioFormatSpec(
     init {
         require(channels in 1..32) { "Channels must be between 1 and 32" }
         require(sampleRate in 1..384_000) { "Sample rate must be between 1 and 384000 Hz" }
-        require(bitDepth in setOf(16, 24)) { "Bit depth must be 16 or 24" }
+        require(bitDepth in setOf(16, 24, 32)) { "Bit depth must be 16, 24, or 32" }
     }
 }
 
@@ -71,7 +71,12 @@ internal fun advertisedFormats(
     fun spec(codec: AudioCodec, rate: Int, depth: Int) = AudioFormatSpec(codec, ADVERTISED_CHANNELS, rate, depth)
     val preferred = codecs.filter(supports).flatMap { codec ->
         val lossless = codec != AudioCodec.OPUS
-        val depths = if (lossless && bitDepth == 24) listOf(24, 16) else listOf(16)
+        val depths = when {
+            !lossless -> listOf(16)
+            codec == AudioCodec.PCM && bitDepth == 32 -> listOf(32, 24, 16)
+            bitDepth >= 24 -> listOf(24, 16)
+            else -> listOf(16)
+        }
         val codecRates = if (lossless) rates.rates else listOf(ADVERTISED_SAMPLE_RATE)
         codecRates.flatMap { rate -> depths.map { spec(codec, rate, it) } }
     }

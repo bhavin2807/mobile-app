@@ -578,10 +578,10 @@ private fun HiResAudioSection(
         },
         trailingContent = {
             Switch(
-                checked = settings.effectiveBitDepth() == SettingsRepository.BIT_DEPTH_HI_RES,
+                checked = settings.effectiveBitDepth() >= SettingsRepository.BIT_DEPTH_HI_RES,
                 onCheckedChange = { hiRes ->
                     onBitDepthChange(
-                        if (hiRes) SettingsRepository.BIT_DEPTH_HI_RES else SettingsRepository.BIT_DEPTH_DEFAULT,
+                        if (hiRes) SettingsRepository.BIT_DEPTH_ULTRA else SettingsRepository.BIT_DEPTH_DEFAULT,
                     )
                 },
                 enabled = available,
