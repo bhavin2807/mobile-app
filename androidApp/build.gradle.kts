@@ -22,7 +22,7 @@ android {
         applicationId = "io.music_assistant.client.video"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 26
+        versionCode = 27
         versionName = appVersionName
     }
     packaging {

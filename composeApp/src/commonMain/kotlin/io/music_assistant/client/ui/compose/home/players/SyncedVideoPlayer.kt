@@ -48,6 +48,7 @@ expect fun SyncedVideoBox(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    onSeekTo: (Long) -> Unit = {},
     onClose: () -> Unit,
 )
 

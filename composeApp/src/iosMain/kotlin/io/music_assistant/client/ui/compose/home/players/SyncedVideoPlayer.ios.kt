@@ -718,6 +718,7 @@ actual fun SyncedVideoBox(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    onSeekTo: (Long) -> Unit,
     onClose: () -> Unit,
 ) {
     val uiState by IosVideoBus.uiState.collectAsStateWithLifecycle()

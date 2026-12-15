@@ -123,6 +123,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.round
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 actual val isSyncedVideoSupported: Boolean = true
 
@@ -181,6 +182,7 @@ private data class ActiveVideoData(
     val onPlayPause: () -> Unit,
     val onNext: () -> Unit,
     val onPrevious: () -> Unit,
+    val onSeekTo: (Long) -> Unit = {},
     val onClose: () -> Unit,
 ) {
     val trackKey: String get() = "$uri|$title|$artist"
@@ -242,11 +244,19 @@ private object ActiveVideoBus {
 
 private class SyncTelemetryBridge(
     private val mainHandler: Handler,
-    private val onTelemetryUpdate: (driftMs: Int, rate: Double, state: Int) -> Unit,
+    private val onTelemetryUpdate: (driftMs: Int, rate: Double, state: Int, ytPosSec: Double) -> Unit,
+    private val onUserSeekRequest: (sec: Double) -> Unit,
 ) {
     @JavascriptInterface
-    fun onTelemetry(driftMs: Int, rate: Double, state: Int) {
-        mainHandler.post { onTelemetryUpdate(driftMs, rate, state) }
+    fun onTelemetry(driftMs: Int, rate: Double, state: Int, ytPosSec: Double) {
+        mainHandler.post { onTelemetryUpdate(driftMs, rate, state, ytPosSec) }
+    }
+
+    @JavascriptInterface
+    fun onUserSeek(sec: Double) {
+        if (!sec.isNaN() && !sec.isInfinite() && sec >= 0.0) {
+            mainHandler.post { onUserSeekRequest(sec) }
+        }
     }
 }
 
@@ -687,6 +697,7 @@ private fun buildYouTubeEmbedHtml(
           var anchorPerfMs = performance.now();
           var anchorPlaying = $isPlaying;
           var anchorMuted = $muted;
+          var anchorSeeking = false;
 
           // PLL servo & adaptive seek calibration state
           var availRates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -696,14 +707,21 @@ private fun buildYouTubeEmbedHtml(
           var seekCalibPending = false;
           var highDriftSinceMs = 0;
 
-          // Smooth YouTube currentTime tracker + stall/freeze watchdog
+          // Throttled play-kick, stall/buffering recovery & user-skip state
           var lastRawYtTime = -1;
           var lastRawWallMs = 0;
           var lastTelemetryMs = 0;
           var lastUnfreezeMs = 0;
+          var lastPlayKickMs = 0;
+          var bufferingSinceMs = 0;
+          var stalledReloadCount = 0;
+          var userSeekGraceUntilMs = 0;
+          var ytDesiredPlay = (!$muted && $isPlaying);
+          var wasPlayingBeforeBg = false;
+          var lastResumeFromBgMs = 0;
 
           function getExpectedTarget(nowMs) {
-            if (!anchorPlaying) return Math.max(0, anchorTarget);
+            if (!anchorPlaying || anchorSeeking) return Math.max(0, anchorTarget);
             return Math.max(0, anchorTarget + (nowMs - anchorPerfMs) / 1000.0);
           }
 
@@ -728,16 +746,70 @@ private fun buildYouTubeEmbedHtml(
             } catch (e) {}
           }
 
-          function hardSeekTo(target, nowMs) {
-            setYtRate(1.0);
-            var seekPos = Math.max(0, target + (anchorPlaying ? seekLatencyEst : 0));
+          // Throttled playVideo() prevents hammering YouTube 20x/sec (which deadlocks WebView HTML5 video)
+          function kickPlay(nowMs, force) {
+            if (destroyed || inBackground || !ytReady || !ytPlayer) return;
+            if (!force && (nowMs - lastPlayKickMs) < 750) return;
+            lastPlayKickMs = nowMs;
             try {
+              if (anchorMuted) {
+                if (!ytPlayer.isMuted || !ytPlayer.isMuted()) ytPlayer.mute();
+              } else {
+                if (ytPlayer.isMuted && ytPlayer.isMuted()) ytPlayer.unMute();
+              }
+              ytPlayer.playVideo();
+            } catch (e) {}
+          }
+
+          function reloadAtPos(posSec, nowMs) {
+            try {
+              setYtRate(1.0);
+              if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
+              var p = Math.max(0, posSec);
+              ytPlayer.loadVideoById({ videoId: currentVid, startSeconds: p });
+              lastHardSeekMs = nowMs;
+              lastUnfreezeMs = nowMs;
+              lastPlayKickMs = nowMs;
+              bufferingSinceMs = 0;
+              lastRawYtTime = -1;
+              lastRawWallMs = nowMs;
+              stalledReloadCount = 0;
+            } catch (e) {}
+          }
+
+          function hardSeekTo(target, nowMs, shouldPlay) {
+            setYtRate(1.0);
+            var wantPlay = (shouldPlay !== undefined) ? !!shouldPlay : (anchorMuted ? anchorPlaying : ytDesiredPlay);
+            var seekPos = Math.max(0, target + (wantPlay ? seekLatencyEst : 0));
+            try {
+              if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
               ytPlayer.seekTo(seekPos, true);
               lastHardSeekMs = nowMs;
-              seekCalibPending = anchorPlaying;
+              seekCalibPending = (anchorMuted && wantPlay);
               highDriftSinceMs = 0;
+              bufferingSinceMs = 0;
               lastRawYtTime = -1;
+              lastRawWallMs = nowMs;
+              if (wantPlay) {
+                kickPlay(nowMs, true);
+                setTimeout(function() {
+                  if (destroyed || inBackground || !ytReady || !ytPlayer) return;
+                  var stillWant = anchorMuted ? anchorPlaying : ytDesiredPlay;
+                  if (stillWant && ytPlayer.getPlayerState() !== 1) {
+                    kickPlay(performance.now(), true);
+                  }
+                }, 420);
+              }
             } catch (e) {}
+          }
+
+          function emitTelemetry(nowMs, driftMsVal, rateVal, stVal, ytPos) {
+            if ((nowMs - lastTelemetryMs) < 220) return;
+            lastTelemetryMs = nowMs;
+            if (window.__maBridge) {
+              var safePos = (typeof ytPos === 'number' && !isNaN(ytPos)) ? ytPos : 0;
+              window.__maBridge.onTelemetry(driftMsVal, rateVal, stVal, safePos);
+            }
           }
 
           function pllTick() {
@@ -745,30 +817,53 @@ private fun buildYouTubeEmbedHtml(
             try {
               var nowMs = performance.now();
               var st = ytPlayer.getPlayerState();
+              var curYt = ytPlayer.getCurrentTime();
+              if (typeof curYt !== 'number' || isNaN(curYt)) curYt = anchorTarget;
 
-              // YT Audio mode (unmuted): YouTube owns Android AudioFocus, which legitimately pauses MA.
-              // Do NOT pause YouTube when MA is paused — let YouTube play freely at 1.0x!
+              // YT Audio mode (unmuted): YouTube owns AudioFocus and plays freely at 1.0x.
+              // Recover automatically from seeks, buffering stalls, and returning from background.
               if (!anchorMuted) {
                 setYtRate(1.0);
                 if (ytPlayer.isMuted && ytPlayer.isMuted()) ytPlayer.unMute();
                 if (st === 1) {
-                  var ytRaw = ytPlayer.getCurrentTime();
-                  if (typeof ytRaw === 'number' && !isNaN(ytRaw)) {
-                    if (ytRaw !== lastRawYtTime) {
-                      lastRawYtTime = ytRaw;
-                      lastRawWallMs = nowMs;
-                    } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 1000 && (nowMs - lastUnfreezeMs) > 2500) {
-                      // Unfreeze stalled Android WebView MediaCodec surface after orientation change
-                      lastUnfreezeMs = nowMs;
-                      ytPlayer.seekTo(ytRaw + 0.05, true);
-                      ytPlayer.playVideo();
+                  bufferingSinceMs = 0;
+                  if (lastRawYtTime >= 0 && Math.abs(curYt - lastRawYtTime) > 2.0) {
+                    // User scrubbed/skipped inside YT Audio mode — keep playing smoothly!
+                    ytDesiredPlay = true;
+                    lastRawYtTime = curYt;
+                    lastRawWallMs = nowMs;
+                    stalledReloadCount = 0;
+                  } else if (curYt !== lastRawYtTime) {
+                    lastRawYtTime = curYt;
+                    lastRawWallMs = nowMs;
+                    stalledReloadCount = 0;
+                  } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 1200 && (nowMs - lastUnfreezeMs) > 2500) {
+                    lastUnfreezeMs = nowMs;
+                    stalledReloadCount++;
+                    if (stalledReloadCount >= 2) {
+                      reloadAtPos(curYt + 0.1, nowMs);
+                    } else {
+                      hardSeekTo(curYt + 0.08, nowMs, true);
                     }
                   }
+                } else if (st === 3) {
+                  if (bufferingSinceMs === 0) bufferingSinceMs = nowMs;
+                  else if ((nowMs - bufferingSinceMs) > 2800 && (nowMs - lastUnfreezeMs) > 2600) {
+                    lastUnfreezeMs = nowMs;
+                    stalledReloadCount++;
+                    if (stalledReloadCount >= 2) {
+                      reloadAtPos(curYt + 0.1, nowMs);
+                    } else {
+                      hardSeekTo(curYt + 0.08, nowMs, true);
+                    }
+                  }
+                } else if (ytDesiredPlay && (st === 2 || st === 5 || st === -1)) {
+                  // Auto-resume if a seek or background return transiently left YT paused
+                  if ((nowMs - lastHardSeekMs) < 2200 || (nowMs - lastResumeFromBgMs) < 2800) {
+                    kickPlay(nowMs, false);
+                  }
                 }
-                if ((nowMs - lastTelemetryMs) >= 250) {
-                  lastTelemetryMs = nowMs;
-                  if (window.__maBridge) window.__maBridge.onTelemetry(0, 1.0, st);
-                }
+                emitTelemetry(nowMs, 0, 1.0, st, curYt);
                 return;
               }
 
@@ -778,53 +873,92 @@ private fun buildYouTubeEmbedHtml(
 
               if (!anchorPlaying) {
                 setYtRate(1.0);
+                bufferingSinceMs = 0;
                 if (st === 1) ytPlayer.pauseVideo();
-                var pausedCur = ytPlayer.getCurrentTime() || 0;
-                if (Math.abs(target - pausedCur) > 0.20 && (nowMs - lastHardSeekMs) > 700) {
-                  hardSeekTo(target, nowMs);
+                if (Math.abs(target - curYt) > 0.25 && (nowMs - lastHardSeekMs) > 800) {
+                  hardSeekTo(target, nowMs, false);
                 }
-                if ((nowMs - lastTelemetryMs) >= 220) {
-                  lastTelemetryMs = nowMs;
-                  if (window.__maBridge) window.__maBridge.onTelemetry(Math.round((target - pausedCur) * 1000), 1.0, st);
-                }
+                emitTelemetry(nowMs, Math.round((target - curYt) * 1000), 1.0, st, curYt);
                 return;
               }
 
               // Playing mode (FLAC master)
-              if (st !== 1 && st !== 3) {
-                ytPlayer.playVideo();
-              }
-
               if (st !== 1) {
                 highDriftSinceMs = 0;
-                if ((nowMs - lastTelemetryMs) >= 220) {
-                  lastTelemetryMs = nowMs;
-                  if (window.__maBridge) window.__maBridge.onTelemetry(0, curRate, st);
+                if (st === 2 || st === 5 || st === -1) {
+                  kickPlay(nowMs, false);
                 }
+                if (bufferingSinceMs === 0) {
+                  bufferingSinceMs = nowMs;
+                } else if ((nowMs - bufferingSinceMs) > 2800 && (nowMs - lastUnfreezeMs) > 2600) {
+                  lastUnfreezeMs = nowMs;
+                  stalledReloadCount++;
+                  if (stalledReloadCount >= 2) {
+                    // Reset wedged Chromium MediaCodec surface cleanly at exact live audio time
+                    reloadAtPos(target, nowMs);
+                  } else {
+                    hardSeekTo(target, nowMs, true);
+                  }
+                }
+                emitTelemetry(nowMs, 0, curRate, st, curYt);
                 return;
               }
 
-              // Smooth currentTime measurement + orientation freeze watchdog
-              var raw = ytPlayer.getCurrentTime();
-              if (typeof raw !== 'number' || isNaN(raw)) return;
+              // st === 1 (playing)
+              bufferingSinceMs = 0;
+              var raw = curYt;
+              var sinceSeek = nowMs - lastHardSeekMs;
+
+              // Detect deliberate user skip inside YouTube (e.g. double-tap +/-10s or timeline drag)
+              if (lastRawYtTime >= 0 && sinceSeek > 1300 && nowMs > userSeekGraceUntilMs) {
+                var wallDt = Math.max(0, (nowMs - lastRawWallMs) / 1000.0);
+                var expectedAdvance = wallDt * curRate;
+                var actualDelta = raw - lastRawYtTime;
+                if (Math.abs(actualDelta - expectedAdvance) > 2.2) {
+                  anchorTarget = Math.max(0, raw);
+                  anchorPerfMs = nowMs;
+                  userSeekGraceUntilMs = nowMs + 2400;
+                  lastRawYtTime = raw;
+                  lastRawWallMs = nowMs;
+                  highDriftSinceMs = 0;
+                  stalledReloadCount = 0;
+                  setYtRate(1.0);
+                  if (window.__maBridge) window.__maBridge.onUserSeek(Math.max(0, raw));
+                  emitTelemetry(nowMs, 0, 1.0, st, raw);
+                  return;
+                }
+              }
+
               var freshSample = (raw !== lastRawYtTime);
               if (freshSample) {
                 lastRawYtTime = raw;
                 lastRawWallMs = nowMs;
-              } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 950 && (nowMs - lastUnfreezeMs) > 2200) {
-                // Self-heal frozen video frame (e.g. after landscape rotation surface resize)
+                stalledReloadCount = 0;
+              } else if (lastRawWallMs > 0 && (nowMs - lastRawWallMs) > 1150 && (nowMs - lastUnfreezeMs) > 2400) {
+                // Self-heal frozen video frame (after seek, orientation flip, or background switch)
                 lastUnfreezeMs = nowMs;
-                hardSeekTo(target, nowMs);
-                ytPlayer.playVideo();
+                stalledReloadCount++;
+                if (stalledReloadCount >= 2) {
+                  reloadAtPos(target, nowMs);
+                } else {
+                  hardSeekTo(target, nowMs, true);
+                }
                 return;
               }
+
+              // Hold steady during user-initiated skip grace window or MA seek confirmation
+              if (nowMs < userSeekGraceUntilMs || anchorSeeking) {
+                setYtRate(1.0);
+                emitTelemetry(nowMs, 0, 1.0, st, raw);
+                return;
+              }
+
               var dt = Math.min(0.32, Math.max(0, (nowMs - lastRawWallMs) / 1000.0));
               var smoothCur = raw + dt * curRate;
               var err = target - smoothCur; // + video behind audio, - video ahead of audio
               var absErr = Math.abs(err);
 
               // Auto-calibrate seek latency once playback stabilizes after a hard seek
-              var sinceSeek = nowMs - lastHardSeekMs;
               if (seekCalibPending && freshSample && sinceSeek >= 380 && sinceSeek <= 1200) {
                 seekCalibPending = false;
                 if (absErr < 1.2) {
@@ -832,9 +966,9 @@ private fun buildYouTubeEmbedHtml(
                 }
               }
 
-              // Stage 1: Large jump -> compensated hard seek
-              if (absErr > 0.85 && sinceSeek > 1100) {
-                hardSeekTo(target, nowMs);
+              // Stage 1: Large jump -> compensated hard seek (always resumes playback!)
+              if (absErr > 0.85 && sinceSeek > 1200) {
+                hardSeekTo(target, nowMs, true);
               } else {
                 // Stage 2: Zero-rebuffer PLL playback-rate micro-servo (locks < 0.055s!)
                 if (curRate > 1.0 && err <= 0.025) {
@@ -860,7 +994,7 @@ private fun buildYouTubeEmbedHtml(
                   if (absErr > 0.24) {
                     if (highDriftSinceMs === 0) highDriftSinceMs = nowMs;
                     else if ((nowMs - highDriftSinceMs) > 2600 && sinceSeek > 1500) {
-                      hardSeekTo(target, nowMs);
+                      hardSeekTo(target, nowMs, true);
                     }
                   } else {
                     highDriftSinceMs = 0;
@@ -868,27 +1002,23 @@ private fun buildYouTubeEmbedHtml(
                 }
               }
 
-              if ((nowMs - lastTelemetryMs) >= 200) {
-                lastTelemetryMs = nowMs;
-                if (window.__maBridge) {
-                  window.__maBridge.onTelemetry(Math.round(err * 1000), curRate, st);
-                }
-              }
+              emitTelemetry(nowMs, Math.round(err * 1000), curRate, st, raw);
             } catch (e) {}
           }
 
           window.__maOnResize = function() {
             if (destroyed || !ytReady || !ytPlayer) return;
             try {
+              var nowMs = performance.now();
               if (typeof ytPlayer.setSize === 'function') {
                 ytPlayer.setSize(window.innerWidth, window.innerHeight);
               }
               var st = ytPlayer.getPlayerState();
-              if ((anchorPlaying || !anchorMuted) && st !== 1 && st !== 3) {
-                ytPlayer.playVideo();
+              var wantPlay = anchorMuted ? anchorPlaying : ytDesiredPlay;
+              if (wantPlay && st !== 1 && st !== 3) {
+                kickPlay(nowMs, true);
               } else if (st === 1) {
-                // Reset watchdog baseline cleanly after resize
-                lastRawWallMs = performance.now();
+                lastRawWallMs = nowMs;
               }
             } catch (e) {}
           };
@@ -897,11 +1027,31 @@ private fun buildYouTubeEmbedHtml(
             inBackground = !!bg;
             if (!ytReady || !ytPlayer || destroyed) return;
             try {
+              var nowMs = performance.now();
               if (inBackground) {
+                var st = ytPlayer.getPlayerState();
+                wasPlayingBeforeBg = (st === 1 || st === 3 || anchorPlaying || ytDesiredPlay);
                 setYtRate(1.0);
                 ytPlayer.pauseVideo();
               } else {
-                pllTick();
+                lastResumeFromBgMs = nowMs;
+                bufferingSinceMs = 0;
+                stalledReloadCount = 0;
+                lastRawYtTime = -1;
+                lastRawWallMs = nowMs;
+                var shouldResume = anchorMuted ? anchorPlaying : (wasPlayingBeforeBg || ytDesiredPlay);
+                if (!anchorMuted && shouldResume) ytDesiredPlay = true;
+                if (shouldResume) {
+                  // Wake Chromium's hardware MediaCodec surface cleanly after background resume
+                  setTimeout(function() {
+                    if (destroyed || inBackground || !ytReady || !ytPlayer) return;
+                    var tNow = performance.now();
+                    var pos = anchorMuted ? getExpectedTarget(tNow) : (ytPlayer.getCurrentTime() || anchorTarget);
+                    hardSeekTo(pos + 0.05, tNow, true);
+                  }, 200);
+                } else {
+                  pllTick();
+                }
               }
             } catch (e) {}
           };
@@ -922,14 +1072,21 @@ private fun buildYouTubeEmbedHtml(
             } catch (e) {}
           };
 
-          window.__maAnchor = function(target, playing, force, muted) {
+          window.__maAnchor = function(target, playing, force, muted, seeking) {
             if (destroyed) return;
             var nowMs = performance.now();
             var prevMuted = anchorMuted;
+            // Respect user-initiated video skip grace window unless forced
+            if (!force && nowMs < userSeekGraceUntilMs && muted) {
+              anchorPlaying = !!playing;
+              anchorSeeking = !!seeking;
+              return;
+            }
             anchorTarget = Math.max(0, target);
             anchorPerfMs = nowMs;
             anchorPlaying = !!playing;
             anchorMuted = !!muted;
+            anchorSeeking = !!seeking;
             if (!ytReady || !ytPlayer) return;
             try {
               if (!anchorMuted) {
@@ -937,16 +1094,24 @@ private fun buildYouTubeEmbedHtml(
                 setYtRate(1.0);
                 ytPlayer.unMute();
                 if (prevMuted || force) {
-                  if (force) hardSeekTo(anchorTarget, nowMs);
-                  ytPlayer.playVideo();
+                  ytDesiredPlay = true;
+                  stalledReloadCount = 0;
+                  if (force) {
+                    hardSeekTo(anchorTarget, nowMs, true);
+                  } else {
+                    kickPlay(nowMs, true);
+                  }
                 }
                 return;
               }
               ytPlayer.mute();
               if (force || !prevMuted) {
+                stalledReloadCount = 0;
                 var cur = ytPlayer.getCurrentTime() || 0;
                 if (Math.abs(anchorTarget - cur) > 0.35 || !anchorPlaying) {
-                  hardSeekTo(anchorTarget, nowMs);
+                  hardSeekTo(anchorTarget, nowMs, anchorPlaying);
+                } else if (anchorPlaying) {
+                  kickPlay(nowMs, true);
                 }
               }
               pllTick();
@@ -961,8 +1126,14 @@ private fun buildYouTubeEmbedHtml(
             anchorPerfMs = nowMs;
             anchorPlaying = !!playing;
             anchorMuted = !!muted;
+            anchorSeeking = false;
+            ytDesiredPlay = (!muted && !!playing);
             lastRawYtTime = -1;
+            lastRawWallMs = nowMs;
             highDriftSinceMs = 0;
+            bufferingSinceMs = 0;
+            stalledReloadCount = 0;
+            userSeekGraceUntilMs = 0;
             if (!ytReady || !ytPlayer) return;
             try {
               setYtRate(1.0);
@@ -970,6 +1141,7 @@ private fun buildYouTubeEmbedHtml(
               var startPos = Math.max(0, anchorTarget + (anchorPlaying ? seekLatencyEst : 0));
               ytPlayer.loadVideoById({ videoId: vid, startSeconds: startPos });
               lastHardSeekMs = nowMs;
+              lastPlayKickMs = nowMs;
               seekCalibPending = anchorPlaying;
               if (!anchorPlaying) {
                 setTimeout(function() { try { ytPlayer.pauseVideo(); } catch(e) {} }, 400);
@@ -1004,8 +1176,7 @@ private fun buildYouTubeEmbedHtml(
                   var nowMs = performance.now();
                   var t = getExpectedTarget(nowMs);
                   if (anchorMuted) ytPlayer.mute(); else ytPlayer.unMute();
-                  hardSeekTo(t, nowMs);
-                  if (anchorPlaying && !inBackground && !destroyed) ytPlayer.playVideo();
+                  hardSeekTo(t, nowMs, anchorPlaying);
                   if (pllTimer !== null) clearInterval(pllTimer);
                   pllTimer = setInterval(pllTick, 50);
                 },
@@ -1014,9 +1185,21 @@ private fun buildYouTubeEmbedHtml(
                     if (ev.data === 1) { try { ytPlayer.pauseVideo(); } catch(e) {} }
                     return;
                   }
+                  var nowMs = performance.now();
                   if (ev.data === 1) {
-                    if (anchorMuted) { try { ytPlayer.mute(); } catch(e) {} }
+                    bufferingSinceMs = 0;
+                    stalledReloadCount = 0;
+                    if (anchorMuted) {
+                      try { ytPlayer.mute(); } catch(e) {}
+                    } else {
+                      ytDesiredPlay = true;
+                    }
                     pllTick();
+                  } else if (ev.data === 2 && !anchorMuted) {
+                    // Only treat as intentional pause in YT Audio if not right after a seek/resume
+                    if ((nowMs - lastHardSeekMs) > 1800 && (nowMs - lastResumeFromBgMs) > 2500) {
+                      ytDesiredPlay = false;
+                    }
                   }
                 }
               }
@@ -1158,6 +1341,7 @@ actual fun SyncedVideoBox(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    onSeekTo: (Long) -> Unit,
     onClose: () -> Unit,
 ) {
     val uiState by ActiveVideoBus.uiState.collectAsStateWithLifecycle()
@@ -1180,6 +1364,7 @@ actual fun SyncedVideoBox(
                 onPlayPause = onPlayPause,
                 onNext = onNext,
                 onPrevious = onPrevious,
+                onSeekTo = onSeekTo,
                 onClose = onClose,
             )
         }
@@ -1317,6 +1502,7 @@ actual fun FullscreenVideoHost() {
     val configuration = LocalConfiguration.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val hostScope = rememberCoroutineScope()
     val positionTracker = remember {
         runCatching { GlobalContext.getOrNull()?.getOrNull<PlayerPositionTracker>() }.getOrNull()
     }
@@ -1371,25 +1557,34 @@ actual fun FullscreenVideoHost() {
     var driftMs by remember { mutableStateOf<Int?>(null) }
     var pllRate by remember { mutableDoubleStateOf(1.0) }
     var ytState by remember { mutableIntStateOf(-1) }
+    var lastYtPosSec by remember { mutableDoubleStateOf(0.0) }
 
     val activeVideo = videos.getOrNull(videoIndex)
     val originUrl = remember(data.serverBaseUrl) {
         data.serverBaseUrl.trimEnd('/').takeIf { it.startsWith("https://") } ?: "https://ma.bhavin.lat"
     }
 
-    fun currentAudioPosAndPlaying(): Pair<Double, Boolean> {
+    fun currentAudioClock(): Triple<Double, Boolean, Boolean> {
         val pos = positionTracker?.effectiveSec(data.positionKey) ?: data.elapsedSec
-        val frozen = positionTracker?.isFrozenUntilConfirmed(data.positionKey) == true
-        return pos to (data.isPlaying && !frozen)
+        val seeking = positionTracker?.isFrozenUntilConfirmed(data.positionKey) == true
+        // Keep playing=data.isPlaying even while Sendspin seek confirms so YouTube NEVER pauses mid-seek!
+        return Triple(pos, data.isPlaying, seeking)
     }
 
-    fun pushAnchorJs(force: Boolean, overrideOffset: Double = videoOffset, overrideMuted: Boolean = videoMuted) {
+    fun pushAnchorJs(
+        force: Boolean,
+        overrideOffset: Double = videoOffset,
+        overrideMuted: Boolean = videoMuted,
+        overridePlaying: Boolean? = null,
+        overrideTargetSec: Double? = null,
+    ) {
         val wv = ActiveVideoBus.webView ?: return
         if (!htmlInitialized || loadedVideoId == null) return
-        val (audioPos, effPlaying) = currentAudioPosAndPlaying()
-        val target = (audioPos + overrideOffset).coerceAtLeast(0.0)
+        val (audioPos, isMaPlaying, isSeeking) = currentAudioClock()
+        val effPlaying = overridePlaying ?: isMaPlaying
+        val target = (overrideTargetSec ?: (audioPos + overrideOffset)).coerceAtLeast(0.0)
         wv.evaluateJavascript(
-            "window.__maAnchor && window.__maAnchor(${String.format(Locale.US, "%.3f", target)}, $effPlaying, $force, $overrideMuted);",
+            "window.__maAnchor && window.__maAnchor(${String.format(Locale.US, "%.3f", target)}, $effPlaying, $force, $overrideMuted, $isSeeking);",
             null,
         )
     }
@@ -1532,15 +1727,36 @@ actual fun FullscreenVideoHost() {
                     // Switching FLAC -> YT Audio: remember if MA was playing so we can resume later
                     wasMaPlayingBeforeYtAudio = data.isPlaying
                     videoMuted = false
-                    pushAnchorJs(force = false, overrideMuted = false)
+                    pushAnchorJs(force = false, overrideMuted = false, overridePlaying = true)
                 } else {
-                    // Switching YT Audio -> FLAC: mute YT and resume MA if AudioFocus paused it
+                    // Switching YT Audio -> FLAC: mute YouTube FIRST (keeps video playing!),
+                    // let Android AudioManager release WebView AudioFocus (160ms), then resume MA
+                    // and seek MA to where the user watched/skipped in YT Audio mode.
+                    val resumeFromYt = lastYtPosSec.takeIf { it > 0.5 }
+                    val shouldResumeMa = wasMaPlayingBeforeYtAudio || ytState == 1 || ytState == 3
                     videoMuted = true
-                    pushAnchorJs(force = true, overrideMuted = true)
-                    if (wasMaPlayingBeforeYtAudio && !data.isPlaying) {
-                        data.onPlayPause()
-                    }
                     wasMaPlayingBeforeYtAudio = false
+                    pushAnchorJs(
+                        force = false,
+                        overrideMuted = true,
+                        overridePlaying = shouldResumeMa || data.isPlaying,
+                        overrideTargetSec = resumeFromYt,
+                    )
+                    hostScope.launch {
+                        delay(160L)
+                        val latest = ActiveVideoBus.data.value ?: return@launch
+                        if (shouldResumeMa && !latest.isPlaying) {
+                            latest.onPlayPause()
+                        }
+                        if (resumeFromYt != null) {
+                            val maPos = positionTracker?.effectiveSec(latest.positionKey) ?: latest.elapsedSec
+                            val desiredAudioSec = (resumeFromYt - videoOffset).coerceAtLeast(0.0)
+                            if (abs(desiredAudioSec - maPos) > 2.0) {
+                                delay(160L)
+                                latest.onSeekTo(desiredAudioSec.roundToLong().coerceAtLeast(0L))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1615,16 +1831,25 @@ actual fun FullscreenVideoHost() {
     LaunchedEffect(activeVideo?.id) {
         val vid = activeVideo?.id ?: return@LaunchedEffect
         videoOffset = loadSavedOffset(context, vid)
-        val (audioPos, effPlaying) = currentAudioPosAndPlaying()
+        val (audioPos, effPlaying, _) = currentAudioClock()
         val startTarget = (audioPos + videoOffset).coerceAtLeast(0.0)
 
         var wv = ActiveVideoBus.webView
         if (wv == null) {
-            val bridge = SyncTelemetryBridge(mainHandler) { dMs, r, st ->
-                driftMs = dMs
-                pllRate = r
-                ytState = st
-            }
+            val bridge = SyncTelemetryBridge(
+                mainHandler = mainHandler,
+                onTelemetryUpdate = { dMs, r, st, ytPos ->
+                    driftMs = dMs
+                    pllRate = r
+                    ytState = st
+                    if (ytPos > 0.0) lastYtPosSec = ytPos
+                },
+                onUserSeekRequest = { ytSec ->
+                    val latest = ActiveVideoBus.data.value ?: return@SyncTelemetryBridge
+                    val audioSec = (ytSec - videoOffset).coerceAtLeast(0.0).roundToLong()
+                    latest.onSeekTo(audioSec)
+                },
+            )
             wv = WebView(context).apply {
                 setBackgroundColor(AndroidColor.BLACK)
                 keepScreenOn = true

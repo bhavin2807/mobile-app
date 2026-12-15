@@ -431,6 +431,7 @@ fun FullPlayerItem(
                     onPlayPause = { playerAction(item, PlayerAction.TogglePlayPause) },
                     onNext = { playerAction(item, PlayerAction.Next) },
                     onPrevious = { playerAction(item, PlayerAction.Previous) },
+                    onSeekTo = { sec -> playerAction(item, PlayerAction.SeekTo(sec)) },
                     onClose = { SyncedVideoSession.close() },
                 )
             } else {
