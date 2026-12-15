@@ -9,6 +9,8 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -165,6 +167,7 @@ private data class VideoCandidate(
     val title: String,
     val channel: String,
     val duration: String,
+    val autoOffset: Double = 0.0,
 )
 
 private data class ActiveVideoData(
@@ -299,7 +302,36 @@ private data class PanelStateInfo(
     val irAvailable: Boolean = false,
     val serverFormatLabel: String = "",
     val serverIsHiRes: Boolean = false,
+    val isRadio: Boolean = false,
+    val radioStation: String = "",
+    val liveTitle: String = "",
+    val liveArtist: String = "",
+    val liveElapsedSec: Double = 0.0,
+    val livePlaying: Boolean = false,
+    val fetchedAtMs: Long = 0L,
 )
+
+private fun estimateAudioOutputLatencySec(context: Context): Double {
+    return runCatching {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 0.0
+        val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val hasWiredOrUsb = outs.any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+        val hasBt = outs.any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+        when {
+            hasWiredOrUsb -> 0.02
+            hasBt -> 0.18
+            else -> 0.0
+        }
+    }.getOrDefault(0.0)
+}
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -307,19 +339,22 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private fun loadSavedOffset(context: Context, videoId: String): Double {
-    if (videoId.isBlank()) return 0.0
+private fun loadSavedOffset(context: Context, videoId: String, fallbackAuto: Double = 0.0): Double {
+    if (videoId.isBlank()) return fallbackAuto
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    return prefs.getFloat(videoId, 0f).toDouble()
+    return if (prefs.contains(videoId)) prefs.getFloat(videoId, 0f).toDouble() else fallbackAuto
 }
 
 private fun saveVideoOffset(context: Context, videoId: String, offsetSec: Double) {
     if (videoId.isBlank()) return
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val rounded = round(offsetSec * 100.0) / 100.0
-    prefs.edit().apply {
-        if (abs(rounded) < 0.01) remove(videoId) else putFloat(videoId, rounded.toFloat())
-    }.apply()
+    prefs.edit().putFloat(videoId, rounded.toFloat()).apply()
+}
+
+private fun clearSavedOffset(context: Context, videoId: String) {
+    if (videoId.isBlank()) return
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(videoId).apply()
 }
 
 private fun formatOffsetLabel(offsetSec: Double): String {
@@ -465,6 +500,7 @@ private suspend fun fetchEnrichPayload(
                                     title = obj.optString("title", title),
                                     channel = obj.optString("channel", ""),
                                     duration = obj.optString("duration", ""),
+                                    autoOffset = obj.optDouble("auto_offset", 0.0).takeIf { !it.isNaN() && !it.isInfinite() } ?: 0.0,
                                 ),
                             )
                         }
@@ -518,11 +554,28 @@ private suspend fun fetchPanelState(
             if (conn.responseCode in 200..299) {
                 val root = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
                 val ir = root.optBoolean("ir_available", false)
-                val fmt = root.optJSONObject("now_playing")?.optJSONObject("audio_format")
+                val np = root.optJSONObject("now_playing")
+                val fmt = np?.optJSONObject("audio_format")
+                val artsArr = np?.optJSONArray("artists")
+                val parsedArtist = buildList {
+                    if (artsArr != null) {
+                        for (i in 0 until artsArr.length()) {
+                            val n = artsArr.optJSONObject(i)?.optString("name").orEmpty().trim()
+                            if (n.isNotEmpty()) add(n)
+                        }
+                    }
+                }.joinToString(", ")
                 return@withContext PanelStateInfo(
                     irAvailable = ir,
                     serverFormatLabel = fmt?.optString("label").orEmpty(),
                     serverIsHiRes = fmt?.optBoolean("is_hires", false) ?: false,
+                    isRadio = np?.optBoolean("is_radio", false) ?: false,
+                    radioStation = np?.optString("radio_station").orEmpty(),
+                    liveTitle = np?.optString("title").orEmpty(),
+                    liveArtist = parsedArtist,
+                    liveElapsedSec = np?.optDouble("elapsed", 0.0)?.takeIf { !it.isNaN() } ?: 0.0,
+                    livePlaying = np?.optString("state").equals("playing", ignoreCase = true),
+                    fetchedAtMs = System.currentTimeMillis(),
                 )
             }
         } finally {
@@ -1582,7 +1635,8 @@ actual fun FullscreenVideoHost() {
         if (!htmlInitialized || loadedVideoId == null) return
         val (audioPos, isMaPlaying, isSeeking) = currentAudioClock()
         val effPlaying = overridePlaying ?: isMaPlaying
-        val target = (overrideTargetSec ?: (audioPos + overrideOffset)).coerceAtLeast(0.0)
+        val btCompSec = if (overrideMuted) estimateAudioOutputLatencySec(context) else 0.0
+        val target = (overrideTargetSec ?: (audioPos + overrideOffset - btCompSec)).coerceAtLeast(0.0)
         wv.evaluateJavascript(
             "window.__maAnchor && window.__maAnchor(${String.format(Locale.US, "%.3f", target)}, $effPlaying, $force, $overrideMuted, $isSeeking);",
             null,
@@ -1770,9 +1824,10 @@ actual fun FullscreenVideoHost() {
 
             override fun resetOffset() {
                 val vid = activeVideo?.id ?: return
-                videoOffset = 0.0
-                saveVideoOffset(context, vid, 0.0)
-                pushAnchorJs(force = true, overrideOffset = 0.0)
+                val auto = activeVideo?.autoOffset ?: 0.0
+                videoOffset = auto
+                clearSavedOffset(context, vid)
+                pushAnchorJs(force = true, overrideOffset = auto)
             }
 
             override fun forceResync() {
@@ -1823,16 +1878,17 @@ actual fun FullscreenVideoHost() {
         )
         videos = fetched
         videoIndex = 0
-        videoOffset = fetched.firstOrNull()?.let { loadSavedOffset(context, it.id) } ?: 0.0
+        videoOffset = fetched.firstOrNull()?.let { loadSavedOffset(context, it.id, it.autoOffset) } ?: 0.0
         loading = false
     }
 
     // Create shared WebView once & load / swap videos with zero recreation
     LaunchedEffect(activeVideo?.id) {
         val vid = activeVideo?.id ?: return@LaunchedEffect
-        videoOffset = loadSavedOffset(context, vid)
+        videoOffset = loadSavedOffset(context, vid, activeVideo.autoOffset)
         val (audioPos, effPlaying, _) = currentAudioClock()
-        val startTarget = (audioPos + videoOffset).coerceAtLeast(0.0)
+        val btCompSec = if (videoMuted) estimateAudioOutputLatencySec(context) else 0.0
+        val startTarget = (audioPos + videoOffset - btCompSec).coerceAtLeast(0.0)
 
         var wv = ActiveVideoBus.webView
         if (wv == null) {
@@ -2224,35 +2280,64 @@ actual fun NowPlayingExploreSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val trackKey = "$uri|$title|$artist"
+    val looksLikeRadio = uri.contains(":radio/") || uri.startsWith("radio") || durationSec <= 0
 
     var selectedTab by remember(initialTab, visible) { mutableStateOf(initialTab) }
-    var enrich by remember(trackKey) { mutableStateOf<EnrichPayload?>(null) }
-    var enrichLoading by remember(trackKey) { mutableStateOf(true) }
     var panelState by remember(queueId) { mutableStateOf(PanelStateInfo()) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
     val bpSnapshot by BitPerfectAudioStatus.state.collectAsStateWithLifecycle()
+    val videoUiState by ActiveVideoBus.uiState.collectAsStateWithLifecycle()
+
+    // Poll /sp-panel/api/state live when on Radio so live ICY stream_title song changes & elapsed stay synced
+    LaunchedEffect(queueId, serverBaseUrl, looksLikeRadio, visible) {
+        while (isActive && visible) {
+            panelState = fetchPanelState(
+                serverBaseUrl = serverBaseUrl,
+                authToken = authToken,
+                playerId = queueId,
+            )
+            if (!looksLikeRadio && !panelState.isRadio) break
+            delay(4000L)
+        }
+    }
+
+    val isRadioActive = looksLikeRadio || panelState.isRadio
+    val effTitle = if (isRadioActive && panelState.liveTitle.isNotBlank()) panelState.liveTitle else title
+    val effArtist = if (isRadioActive && panelState.liveArtist.isNotBlank()) panelState.liveArtist else artist
+    val effUri = if (isRadioActive) "" else uri
+    val trackKey = "$effUri|$effTitle|$effArtist"
+
+    // Live 250ms ticking elapsed clock for Radio synced lyrics
+    var radioLiveElapsed by remember(trackKey) { mutableDoubleStateOf(panelState.liveElapsedSec) }
+    LaunchedEffect(isRadioActive, panelState.fetchedAtMs, panelState.liveElapsedSec, panelState.livePlaying) {
+        if (!isRadioActive) return@LaunchedEffect
+        while (isActive) {
+            val dt = if (panelState.livePlaying && panelState.fetchedAtMs > 0L) {
+                ((System.currentTimeMillis() - panelState.fetchedAtMs).coerceAtLeast(0L)) / 1000.0
+            } else {
+                0.0
+            }
+            radioLiveElapsed = (panelState.liveElapsedSec + dt).coerceAtLeast(0.0)
+            delay(250L)
+        }
+    }
+    val displayElapsedSec = if (isRadioActive) radioLiveElapsed else elapsedSec
+
+    var enrich by remember(trackKey) { mutableStateOf<EnrichPayload?>(null) }
+    var enrichLoading by remember(trackKey) { mutableStateOf(true) }
 
     LaunchedEffect(trackKey) {
         enrichLoading = true
         enrich = fetchEnrichPayload(
             serverBaseUrl = serverBaseUrl,
             authToken = authToken,
-            uri = uri,
-            title = title,
-            artist = artist,
-            album = album,
-            durationSec = durationSec,
+            uri = effUri,
+            title = effTitle,
+            artist = effArtist,
+            album = if (isRadioActive) "" else album,
+            durationSec = if (isRadioActive) 0 else durationSec,
         )
         enrichLoading = false
-    }
-
-    LaunchedEffect(queueId, serverBaseUrl) {
-        panelState = fetchPanelState(
-            serverBaseUrl = serverBaseUrl,
-            authToken = authToken,
-            playerId = queueId,
-        )
     }
 
     fun playRelatedTrack(track: RelatedTrackItem, option: String) {
@@ -2298,16 +2383,24 @@ actual fun NowPlayingExploreSheet(
                 .padding(horizontal = 16.dp),
         ) {
             Text(
-                text = title.ifBlank { "Now Playing" },
+                text = effTitle.ifBlank { "Now Playing" },
                 color = Color.White,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (artist.isNotBlank() || album.isNotBlank()) {
+            val subtitleText = buildList {
+                if (effArtist.isNotBlank()) add(effArtist)
+                if (isRadioActive && panelState.radioStation.isNotBlank()) {
+                    add("📻 ${panelState.radioStation}")
+                } else if (album.isNotBlank()) {
+                    add(album)
+                }
+            }.joinToString(" • ")
+            if (subtitleText.isNotBlank()) {
                 Text(
-                    text = listOf(artist, album).filter { it.isNotBlank() }.joinToString(" • "),
+                    text = subtitleText,
                     color = Color(0xFFB3B3B3),
                     fontSize = 13.sp,
                     maxLines = 1,
@@ -2383,7 +2476,7 @@ actual fun NowPlayingExploreSheet(
                     "lyrics" -> LyricsTabContent(
                         loading = enrichLoading,
                         payload = enrich,
-                        elapsedSec = elapsedSec,
+                        elapsedSec = displayElapsedSec,
                         onSeekTo = onSeekTo,
                     )
 
@@ -2407,6 +2500,7 @@ actual fun NowPlayingExploreSheet(
                         snapshot = bpSnapshot,
                         serverFormatLabel = panelState.serverFormatLabel,
                         serverIsHiRes = panelState.serverIsHiRes,
+                        videoUiState = videoUiState,
                         onToggleBitPerfect = { enabled ->
                             context.getSharedPreferences(AUDIOPHILE_PREFS, Context.MODE_PRIVATE)
                                 .edit()
@@ -2708,6 +2802,7 @@ private fun AudiophileTabContent(
     snapshot: BitPerfectSnapshot,
     serverFormatLabel: String,
     serverIsHiRes: Boolean,
+    videoUiState: VideoEngineUiState,
     onToggleBitPerfect: (Boolean) -> Unit,
     onToggle32Bit: (Boolean) -> Unit,
     onSelectCodec: (AudioCodec) -> Unit,
@@ -2934,6 +3029,80 @@ private fun AudiophileTabContent(
             SignalRow("Hi-Res Engine", "32-bit PCM • 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz")
             HorizontalDivider(color = Color(0xFF2A2A2E))
             SignalRow("Android API", "API ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})")
+        }
+
+        if (videoUiState.videos.isNotEmpty()) {
+            val activeVid = videoUiState.videos.getOrNull(videoUiState.videoIndex)
+            val actions = ActiveVideoBus.actions
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "VIDEO ↔ AUDIO SYNC OFFSET",
+                        color = Color(0xFF8E8E96),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp,
+                    )
+                    Text(
+                        text = formatOffsetLabel(videoUiState.videoOffset),
+                        color = SpotifyBrightGreen,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (activeVid != null && activeVid.autoOffset > 0.1) {
+                    Text(
+                        text = "SponsorBlock auto-intro offset detected: ${formatOffsetLabel(activeVid.autoOffset)} (Bluetooth latency auto-compensated)",
+                        color = Color(0xFFA0A0A8),
+                        fontSize = 11.sp,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val steps = listOf(
+                        "-1s" to -1.0,
+                        "-0.2s" to -0.2,
+                        "Auto" to null,
+                        "+0.2s" to 0.2,
+                        "+1s" to 1.0,
+                    )
+                    for ((lbl, delta) in steps) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (delta == null) SpotifyGreen else PillBg)
+                                .clickable {
+                                    if (delta == null) actions?.resetOffset()
+                                    else actions?.nudge(delta)
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = lbl,
+                                color = if (delta == null) Color.Black else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(24.dp))
     }
